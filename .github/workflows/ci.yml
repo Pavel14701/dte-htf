@@ -1,0 +1,100 @@
+# CI gates (HTF_PLAN I.4). Runs on every push; determinism job runs the
+# two-toolchain bit-for-bit gate via hash FILES (not stdout parsing);
+# nightly runs the 10^5 proptest gate.
+#
+# Gates run in BOTH profiles: debug (overflow-checks on) and release
+# (overflow wraps silently — the checked-arithmetic policy must hold where
+# it matters, i.e. in prod-shaped builds).
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 3 * * *" # nightly: 10^5 proptest cases
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable # honors rust-toolchain.toml (1.88.0)
+        with:
+          components: clippy
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - name: gates in release (prod-shaped build)
+        run: cargo test --workspace --release
+
+  determinism:
+    # Bit-for-bit replay across compiler versions (acceptance I).
+    # Each toolchain writes target/determinism_<tc>.hash via DTE_HASH_OUT;
+    # the file contains the CHECKPOINT_CHAIN over ALL mid-stream hashes
+    # (a final hash alone is blind when the archive ends with a Replace
+    # snapshot) + the final hash as a smoke line. The compare job diffs
+    # whole files — any mid-stream divergence fails the merge.
+    strategy:
+      matrix:
+        toolchain: [1.85.0, 1.88.0]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+      - name: replay + write hash file
+        run: |
+          DTE_HASH_OUT="$PWD/target/determinism_${{ matrix.toolchain }}.hash" \
+            cargo test --release -p dte-core --test replay_determinism emit_cross_toolchain_hash -- --nocapture
+          cat "target/determinism_${{ matrix.toolchain }}.hash"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: determinism-${{ matrix.toolchain }}
+          path: target/determinism_${{ matrix.toolchain }}.hash
+
+  determinism-compare:
+    needs: determinism
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+      - name: all toolchains agree (checkpoint chain, byte-for-byte)
+        run: |
+          files=(determinism-*/determinism_*.hash)
+          first="${files[0]}"
+          echo "--- $first ---"
+          cat "$first"
+          for f in "${files[@]}"; do
+            if ! diff -q "$first" "$f" >/dev/null; then
+              echo "REPLAY DETERMINISM BROKEN ACROSS TOOLCHAINS: $f"
+              diff "$first" "$f" || true
+              exit 1
+            fi
+          done
+          echo "all ${#files[@]} toolchains agree on the full checkpoint chain"
+
+  bench-compile:
+    # Benchmarks must keep compiling (actual latency numbers come from the
+    # self-hosted runner near the venue — budgets.md §3).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo bench --workspace --no-run
+
+  proptest-100k:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace --release
+        env:
+          DTE_PROPTEST_CASES: "100000"

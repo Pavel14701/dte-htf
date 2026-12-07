@@ -1,0 +1,11 @@
+[package]
+name = "dte-recfmt"
+description = "Recorder wire format (docs/recorder_design.md): fixed-width LE records, explicit padding, CRC32 chunks, schema versioning. The only crate allowed to define on-disk bytes."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+
+[dev-dependencies]

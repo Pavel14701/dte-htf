@@ -1,0 +1,9 @@
+/target
+target/
+**/*.rs.bk
+*.profraw
+*.profdata
+/criterion
+/data
+.DS_Store
+Thumbs.db

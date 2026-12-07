@@ -1,0 +1,16 @@
+[package]
+name = "dte-venue"
+description = "Venue abstraction: VenueFeed trait, synthetic deterministic feed, time-sync manager. Adding a venue must not touch dte-core or strategies (HTF_PLAN I.2)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "feed_bench"
+harness = false

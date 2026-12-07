@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "crates/venue", "crates/recfmt"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace.dependencies]
+proptest = "1"
+criterion = "0.5"
+
+dte-core = { path = "crates/core" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+panic = "abort"   # HTF_PLAN III.1; tests use the `test` profile and are unaffected
+debug = true

@@ -1,0 +1,4 @@
+# Pinned toolchain — determinism gate (HTF_PLAN I.4).
+# Any change here is a PR-level event: two-toolchain replay determinism must re-pass.
+[toolchain]
+channel = "1.88.0"
