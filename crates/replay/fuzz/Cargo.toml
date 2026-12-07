@@ -1,0 +1,39 @@
+[package]
+name = "dte-replay-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Self-contained workspace: the root workspace must never build this
+# crate (libfuzzer-sys needs nightly; the offline 24 h gate is manual).
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dte-core = { path = "../../core" }
+dte-recfmt = { path = "../../recfmt" }
+dte-replay = { path = ".." }
+
+[[bin]]
+name = "replay_decode"
+path = "fuzz_targets/replay_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "replay_archive"
+path = "fuzz_targets/replay_archive.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idx_decode"
+path = "fuzz_targets/idx_decode.rs"
+test = false
+doc = false
+bench = false

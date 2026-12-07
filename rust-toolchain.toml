@@ -2,3 +2,4 @@
 # Any change here is a PR-level event: two-toolchain replay determinism must re-pass.
 [toolchain]
 channel = "1.88.0"
+components = ["rust-analyzer"]

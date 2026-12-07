@@ -51,15 +51,19 @@ pub enum DisconnectReason {
 pub enum FeedItem {
     /// Hot path: market data event.
     Market(FeedEvent),
-    /// Sequence gap detected on `symbol` (`from_seq` missed, `to_seq` is
-    /// the next seen). The replay-validator / recorder must mark the gap
-    /// and resync — never silently continue.
+    /// Sequence gap detected on `symbol`: the covered (missing) range is
+    /// `[from_seq, to_seq]` **inclusive**, and the next seen event must be
+    /// `to_seq + 1` — identical payload semantics to the wire
+    /// `WireEvent::Gap` and the Backpressure marker, so the recorder maps
+    /// it 1:1 and the replay tracker resumes deterministically. The
+    /// replay-validator / recorder must mark the gap and resync — never
+    /// silently continue.
     Gap {
         /// Symbol whose sequence gapped.
         symbol: SymbolId,
-        /// Last sequence seen before the gap.
+        /// First missing sequence (last seen = `from_seq - 1`).
         from_seq: u64,
-        /// First sequence seen after the gap.
+        /// Last missing sequence (next seen = `to_seq + 1`).
         to_seq: u64,
     },
     /// Connection dropped; the adapter reconnects on its own.

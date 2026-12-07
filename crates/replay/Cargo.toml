@@ -1,0 +1,19 @@
+[package]
+name = "dte-replay"
+description = "Replay validator (PR 2b): monotonic seq, cross-book detection, on-read dedup, ApplySummary aggregation (never swallow errors), chain-determinism over multi-file archives, deterministic bounded fuzz. Wire bytes come exclusively from dte-recfmt."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+dte-recfmt = { path = "../recfmt" }
+
+[dev-dependencies]
+criterion.workspace = true
+dte-recorder = { path = "../recorder" }
+dte-venue = { path = "../venue" }
+
+[[bench]]
+name = "replay_bench"
+harness = false

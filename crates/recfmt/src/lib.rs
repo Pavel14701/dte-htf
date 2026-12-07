@@ -20,6 +20,7 @@
 pub mod crc;
 pub mod event;
 pub mod header;
+pub mod idx;
 
 pub use crc::crc32;
 pub use event::{
@@ -28,6 +29,9 @@ pub use event::{
 };
 pub use header::{
     ChunkHeader, FileHeader, CHUNK_HEADER_SIZE, FILE_HEADER_SIZE, MAGIC, SCHEMA_VERSION,
+};
+pub use idx::{
+    IdxEntry, IdxHeader, IDX_ENTRY_SIZE, IDX_EVERY, IDX_HEADER_SIZE, IDX_MAGIC, IDX_SCHEMA_VERSION,
 };
 
 /// Wire-format `UpdateKind` tags (payload byte).

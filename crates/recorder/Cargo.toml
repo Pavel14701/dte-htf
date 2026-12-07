@@ -1,0 +1,18 @@
+[package]
+name = "dte-recorder"
+description = "Zero-loss recorder (PR 2a): rotation 512MB/1h on event boundaries, 65,536-event chunks with exact event_count, .idx sidecar, lineage headers, crash recovery by truncating corrupt tails. Wire bytes come exclusively from dte-recfmt."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+dte-recfmt = { path = "../recfmt" }
+dte-venue = { path = "../venue" } # `record()` takes `&FeedItem` — a real dep, not dev-only
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "record_bench"
+harness = false

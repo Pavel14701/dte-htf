@@ -269,6 +269,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dte-recorder"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "dte-core",
+ "dte-recfmt",
+ "dte-venue",
+]
+
+[[package]]
+name = "dte-replay"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "dte-core",
+ "dte-recfmt",
+ "dte-recorder",
+ "dte-venue",
+]
+
+[[package]]
 name = "dte-venue"
 version = "0.1.0"
 dependencies = [

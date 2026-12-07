@@ -72,7 +72,7 @@ Payload по kind (LE, упаковано, без padding'а компилято�
 - Trade: trade_id u64, price i64, qty i64, aggressor u8, _pad[3] → 28 B
 - RefPrice: mark i64, index i64 → 16 B
 - Funding: rate_e9 i64 → 8 B
-- Gap: from_seq u64, to_seq u64 → 16 B (см. D6)
+- Gap: from_seq u64, to_seq u64 → 16 B (см. D6). Семантика обоих маркеров (Gap и Backpressure) едина: `[from_seq, to_seq]` — покрытый (пропущенный) диапазон **включительно**, следующее событие потока = `to_seq + 1` (унифицировано 2026-12-08 на интеграции 2a/2b — прежняя формулировка «first seen after» давала off-by-one в трекере)
 
 Правила: `to_le_bytes` **явно**; `assert_eq!(size_of…) ` — на структуру-вьюху не
 полагаемся; юнит-тесты pin'ят байтовые длины. Fuzz parser'а ловит любой layout-баг.
@@ -122,6 +122,46 @@ PR №3 не упирался молча.
 обработать, не может «не заметить». Принцип тот же, что `FeedItem::Gap`:
 gap не маскируется под тишину. Sidecar-файлы — только `.idx` (seek-оптимизация,
 не данные).
+
+## R-решения recorder'а (зафиксированы 2026-12-08, до кода)
+
+| # | Вопрос | Решение | Обоснование |
+|---|---|---|---|
+| R1 | Dedup: on-write или on-read | **on-read** (replay-validator) | Recorder не теряет данные при рестарте; дубликаты пишутся как есть, валидатор детектит и агрегирует в data-quality. On-write = ring last-N seq = сложность рестарта и риск тихого дропа |
+| R2 | Backpressure-маркер | **отдельный `WireKind::Backpressure` (kind=6)**, payload 24 B: `dropped_count u64, from_seq u64, to_seq u64` | Gap = «биржа пропустила», Backpressure = «мы пропустили» — разная диагностика, никогда не мержить. Реализован в recfmt; stream не содержит молчаливых дыр нашего производства |
+| R3 | Ротация: mid-event или wait | **wait** — завершить событие, потом ротировать | Mid-event = частичное событие в двух файлах = сломанный replay. Ротация всегда на границе события/чанка |
+| R4 | Триггеры ротации | **оба**: 512 MB или 1 час, что раньше; configurable (для тестов — маленькие пороги, см. R8) | Зафиксировано в D5 |
+| R5 | Chunk: по count или size | **по count (65 536)**; последний chunk файла может быть меньше — `ChunkHeader.event_count` обязан быть **точным** (валидатор сверяет с фактическим числом декодированных событий) | «или 512 MB» из D5 относится к ротации файла, не к чанку |
+| R6 | Crash recovery: partial chunk | На старте recorder читает хвост последнего файла: если CRC последнего чанка не сходится или `event_count` не совпадает с фактическим — **truncate файла до последней валидной границы чанка**, начать новый чанк/файл | Иначе replay упадёт на битом хвосте после каждого крэша. Partial chunk = данные после последнего валидного чанка считаются незаписанными (zero-loss для валидных, битый хвост отброшен явно с логом) |
+| R7 | Chain через границы файлов | Replay-validator читает файлы в лексико-временном порядке и чейн**ит через** границы: чекпоинты — свойство логического потока, не файла. Gap/Backpressure-маркеры на стыках тоже участвуют | 3-day архив = ~5–7 файлов; chain-determinism тест в 2b обязан использовать multi-file вход (см. гейт 13) |
+| R8 | Тесты ротации без 24 ч ожидания | **Forced rotation**: конфиг с `max_file_size`/`max_file_time` порядка байт/секунд в интеграционных тестах; 24-часовой прогон — nightly/staging | ~4.32M событий × 44 B ≈ 190 MB/сутки < 512 MB — естественной ротации в тесте не будет никогда |
+
+## `.idx` — байтовый layout (в recfmt, не в recorder)
+
+```
+IdxHeader (16 B):
+  magic: [u8; 4]   = b"DTEI"
+  schema_version: u16 = 1     // независимая от data-схемы: индекс — кэш, регенерируется
+  reserved: u16    = 0
+  entry_count: u32
+  _pad: [u8; 4]    // явный
+
+IdxEntry (24 B, по одному на каждые IDX_EVERY = 1024 события):
+  file_offset: u64  // байт-офсет в data-файле, FileHeader (24 B) включён
+  first_seq: u64    // seq первого события по этому offset
+  exchange_ms: i64  // ts_exchange первого события — time-based seek
+```
+
+Формат реализован в `crates/recfmt/src/idx.rs` (encode/decode + round-trip +
+bad-magic/schema тесты). Recorder только пишет; байтовый контракт тестируется один раз здесь.
+
+## Split PR №2 → 2a / 2b (+ перенос гейта 13 в PR №3)
+
+| Под-PR | Scope | Гейты чеклиста | Примечание |
+|---|---|---|---|
+| **2a** (recorder) | rotation, chunking, dedup-на-read, Backpressure-маркер, `.idx`, lineage, crash recovery (R1–R8) | 5, 7, 8, 15, 16 | Recorder готов, replay ещё нет; forced-rotation тесты |
+| **2b** (replay + fuzz) | monotonic seq, cross-book (`check_well_formed`), `ApplySummary`-отчёт, BookLarge apply zero-alloc (decode/apply split), fuzz parser, **chain-determinism на synthetic 24 h + 3-day multi-file (R7)** | 9, 10, 11, 12, 14, 17, 18 + **13 (synthetic)** | 2a и 2b параллелятся: recorder пишет синтетику, replay читает |
+| **PR №3** | Real Bybit adapter → реальные архивы | **13b (real archive chain)** | 13 закрывается на synthetic с пометкой «synthetic, real pending» — честная прогрессия, 2b не блокируется отсутствием архивов |
 
 ## Acceptance checklist PR №2 (из ревью)
 

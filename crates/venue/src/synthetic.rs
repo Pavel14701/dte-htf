@@ -91,7 +91,16 @@ impl SyntheticFeed {
             } else {
                 Side::Ask
             };
-            let price_raw = 47_684_500 + (self.rng.below(12_800) as i64) - 6_400;
+            // **Side discipline** (invariant W1 — a real venue never sends
+            // crossing L2 updates): bid deltas stay strictly below the
+            // spread, ask deltas strictly above. After a Replace snapshot
+            // the best quotes sit at mid∓1, so each side keeps to its own
+            // half of the ±12_737 window; without this the random mix
+            // crosses the book on nearly every post-snapshot delta.
+            let price_raw = match side {
+                Side::Bid => 47_684_500 - 2 - (self.rng.below(12_736) as i64),
+                Side::Ask => 47_684_500 + 2 + (self.rng.below(12_736) as i64),
+            };
             let kind = match self.rng.below(12) {
                 0 => UpdateKind::Set(Qty::ZERO),
                 1 => UpdateKind::Add(

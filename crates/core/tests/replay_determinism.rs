@@ -298,6 +298,13 @@ DETERMINISM_HASH: {h1:x}
 
 /// Deterministic fold over all checkpoint hashes (splitmix-style finalizer
 /// per step; integer-only — identical on every compiler/platform).
+///
+/// **Order-sensitive by construction**: the running state passes through
+/// the splitmix finalizer between checkpoints, so `mix(h₀+c₁)+c₂ ≠
+/// mix(h₀+c₂)+c₁` — a permutation of checkpoints changes the chain.
+/// This is load-bearing: two archives with the same checkpoints in a
+/// different order (e.g. files replayed out of order) must NOT pass the
+/// gate. Proven by `chain_order_matters` below.
 fn checkpoint_chain(checkpoints: &[u64]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for &c in checkpoints {
@@ -307,4 +314,25 @@ fn checkpoint_chain(checkpoints: &[u64]) -> u64 {
         h ^= h >> 33;
     }
     h
+}
+
+#[test]
+fn chain_order_matters() {
+    // Adjacent transposition — the minimal permutation.
+    assert_ne!(
+        checkpoint_chain(&[1, 2, 3, 4]),
+        checkpoint_chain(&[1, 3, 2, 4]),
+        "chain must be order-sensitive (adjacent swap)"
+    );
+    // Realistic scale: swap two checkpoints in the middle of 200.
+    let base: Vec<u64> = (0..200u64).map(|i| 0x1_0000_0000 + i * 7).collect();
+    let mut swapped = base.clone();
+    swapped.swap(50, 51);
+    assert_ne!(
+        checkpoint_chain(&base),
+        checkpoint_chain(&swapped),
+        "chain must be order-sensitive (mid-stream swap)"
+    );
+    // Sanity: identical order → identical chain (the actual gate property).
+    assert_eq!(checkpoint_chain(&base), checkpoint_chain(&base));
 }

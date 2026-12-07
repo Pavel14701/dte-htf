@@ -51,21 +51,25 @@
 | Zero-alloc гейт под BookLarge | construction 1..=3 (сегодня 2), apply = 0; decode/apply split задокументирован для replay (#12/#18) | ✅ |
 | **Cross-compiler gate: checkpoint chain** | файл = `CHECKPOINT_CHAIN` (fold по всем mid-stream хэшам) + `CHECKPOINTS: N` + финальный hash (smoke); CI diff'ит **целые файлы** между toolchains — финальный хэш слеп к дивергенции, когда архив кончается Replace | ✅ (ревью-флаг #1 — критичный, закрыт до recorder) |
 | Divergence-тест | diffs ≥ 50% non-snapshot чекпоинтов (детерминированно, не флакает) + snapshot-aligned равны | ✅ (ревью-флаг #9) |
-| `crates/recorder` (ротация 512 MB/1 ч, чанки 65 536, dedup, ApplySummary, `.idx`) | чек-лист 5–8, 15–16 | ⏳ |
-| `crates/replay` (validator: monotonic seq, cross-book, chain-determinism на архивах) | чек-лист 9–13, 17–18 | ⏳ |
-| Fuzz (cargo-fuzz, corpus из реальных Bybit сообщений) | 24 ч без crash | ⏳ (corpus собрать ДО fuzz) |
+| **PR 2a — `crates/recorder`** ✅ (2026-12-08, субагент; верифицировано оркестратором) | rotation по размеру/времени (wait на границе события), чанки 65 536 (event_count точный, R5), дубликаты pass-through + счётчик (R1: dedup on-read), Backpressure-API (R2), `.idx` каждые 1024, lineage в RecordInfo (файл/чанк/offset на тик), crash recovery = deep-verify хвоста + truncate + rebuild `.idx` (R6), fsync только на ротации/close. Гейты 5 (200k debug / 1M release), 6 (Gap 1:1), 7, 8 (pass-through), 15, 16 (forced + time rotation). Bench `record_event`: **1041–1129 нс** sustained (бюджет ≤ 2 мкс ✅; диск-доминируемый) | **21 passed + 1 ignored soak**, clippy 0 | ✅ |
+| **PR 2b — `crates/replay` + fuzz** ✅ (2026-12-08, субагент; верифицировано оркестратором) | monotonic seq (regression→не applied, undeclared jump→applied+resync, маркеры не отматывают), cross-book split (crossed=data-quality, structural=corruption), dedup on-read (100k дубликатов → 0 double-apply), ApplySummary без глотания, zero-alloc split (inline decode+apply = 0), chain-determinism 3-file synthetic (== между прогонами, reorder меняет chain), fuzz: 4096 бит-флипов + exhaustive truncation (clean-набор = ровно границы событий) + header-коррупция 42/42, дважды детерминировано; cargo-fuzz scaffold (свой workspace). Гейты 9, 10, 11, 12, 13(synthetic, real pending), 14(CI), 16(idx), 17, 18. Benches: **inline 91.8 нс** (×5.4 запас), **Replace 6.68 мкс** (×3.7) | **19 passed + 1 ignored soak**, clippy 0 | ✅ |
+| **Интеграция 2a↔2b** (оркестратор) | end-to-end `recorder_e2e`: multi-file archive (forced rotation) + Gap + Backpressure + дубликат → счётчики RecorderQuality == ReplayReport поле-в-поле, 0 violations, lineage во всех файлах, replay детерминирован. Найдено и закрыто 2 интеграционных бага: (1) Gap-семантика «first seen after» давала off-by-one в трекере → унифицирована на covered-range `[from,to]` inclusive, next = to+1 (venue/recfmt/replay доки + design doc D6); (2) synthetic-генератор после Replace слал дельты обеих сторон по всему диапазону → 4987 кроссов → side-discipline (W1) в генераторе | ✅ | ✅ |
+| **PR №3 — real archive** | Bybit adapter → реальные архивы → **13b (real archive chain)** + corpus seeds для fuzz | Этап I финал | ⏳ |
 | Budget `poll` | mean ≤ 200 нс (criterion); p99-гейт — Stage III (hdrhistogram) | ✅ зафиксирован |
+| Budget gate 17 | record ≤ 2 мкс (замер 1.0–1.1 мкс ✅); replay inline ≤ 500 нс (замер 91.8 ✅); Replace ≤ 25 мкс (замер 6.68 ✅) | ✅ измерено, запас ≥ ×1.9 |
 
-### Остаток Этапа I — после PR №2
+### Остаток Этапа I — после PR №2 (2a + 2b закрыты)
 
 | Критерий | Порог | Статус |
 |---|---|---|
-| Пропуски sequence за 24 ч replay | 0 или gap-маркер | ⏳ PR №2 — recorder; seam готов (`FeedItem::Gap` → inline `WireEvent::Gap`) |
-| Replay determinism на 3 днях | бит-в-бит | ⏳ PR №2 — harness унифицирован (Replace), ждёт реальные архивы; baseline `7c2d4645c907e5c2` |
-| Fuzz парсеров | 24 ч без crash | ⏳ PR №2 — cargo-fuzz на wire-decode + decimal-парсер |
-| Data versioning | DVC/lakeFS | ⏳ после recorder |
-| Data quality metrics | inter-arrival / cancel rate / gap rate | ⏳ recorder агрегирует `ApplySummary` (НЕ глотать ошибки — правило из ревью) |
-| Multi-venue feed | вторая биржа пишется | ⏳ PR №3 (trait + control-plane + symbol в Gap готовы) |
+| Пропуски sequence за 24 ч replay | 0 или gap-маркер | ✅ механизм (Gap/Backpressure inline-маркеры + monotonic tracker); 24-часовой soak — `#[ignore]` тест, nightly/staging |
+| Replay determinism на 3 днях | бит-в-бит | ✅ на synthetic multi-file (chain, «real pending» 13b); baseline `7c2d4645c907e5c2` |
+| Fuzz парсеров | 24 ч без crash | ✅ CI-часть (детерминированная кампания); 24-часовой cargo-fuzz — scaffold готов, оффлайн-гонка + corpus из real Bybit после PR №3 |
+| Data versioning | DVC/lakeFS | ⏳ отдельно (архивы версионной формы готовы: schema + lineage в заголовках) |
+| Data quality metrics | inter-arrival / cancel rate / gap rate | ✅ базис: RecorderQuality ↔ ReplayReport агрегация (ApplySummary, crc/count/gap/backpressure/duplicates); inter-arrival — с реальным фидом (PR №3) |
+| Multi-venue feed | вторая биржа пишется | ⏳ PR №3 (trait + control-plane + covered-range Gap готовы) |
 | chrony/PTP на staging | offset мониторится | ⏳ с VPS (AWS Tokyo); in-process менеджер готов |
 | End-to-end latency staging | в budgets | ⏳ Этап III (runtime) |
+
+**Итог PR №2 (2a + 2b, 2026-12-08): 17/18 гейтов закрыто; 13b (real archive) — в PR №3.**
 

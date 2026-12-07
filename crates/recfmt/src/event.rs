@@ -20,11 +20,17 @@ pub const UPDATE_WIRE_SIZE: usize = 18;
 /// turn into an unbounded allocation (~19 MB at 18 B/update).
 pub const MAX_LARGE_BATCH_DECODE: u32 = 1 << 20;
 
-/// In-memory size ceiling for the wire enum (mirrors `FeedEvent`'s 640 B
-/// ceiling). NOTE: the WIRE representation is a **byte stream**, not a
-/// struct — a 44 B prefix written field-by-field via `to_le_bytes` /
-/// `from_le_bytes`, explicit pad bytes, no `#[repr(C)]`, no transmute:
-/// identical bytes on every compiler/platform.
+/// **Что пинит этот assert** (review-вопрос #2 — две разные вещи, не путать):
+/// 1. `size_of::<WireEvent>()` — это **in-memory** размер энума (стоимость
+///    move на hot path recorder'а), зеркало потолка `FeedEvent` ≤ 640 B.
+///    Он НЕ описывает формат на диске.
+/// 2. Wire-байтовый layout пинится **отдельно и точно**: константами
+///    [`EVENT_PREFIX_SIZE`] = 44 и [`UPDATE_WIRE_SIZE`] = 18, длинами
+///    payload в [`event_encoded_len`] и байт-уровневыми тестами
+///    (`header_sizes_are_pinned`, bit-флипы). На диске — **byte stream**:
+///    поля пишутся по одному через `to_le_bytes` / читаются
+///    `from_le_bytes`, pad явный, ноль `#[repr(C)]`, ноль transmute —
+///    байтово идентично на любом компиляторе/платформе.
 const _: () = assert!(
     core::mem::size_of::<WireEvent>() <= 640,
     "in-memory WireEvent size regressed — shrink the inline window"
@@ -46,6 +52,10 @@ pub enum WireKind {
     Funding = 4,
     /// Inline sequence-gap marker (design D6).
     Gap = 5,
+    /// Recorder-side backpressure marker (design R2): **we** dropped data
+    /// (buffer overflow / shutdown race) — semantically distinct from Gap
+    /// ("the venue skipped"), different diagnostics, never merged.
+    Backpressure = 6,
 }
 
 impl WireKind {
@@ -59,6 +69,7 @@ impl WireKind {
             3 => Some(WireKind::RefPrice),
             4 => Some(WireKind::Funding),
             5 => Some(WireKind::Gap),
+            6 => Some(WireKind::Backpressure),
             _ => None,
         }
     }
@@ -84,12 +95,30 @@ pub enum WireEvent {
     /// Funding sample.
     Funding(FundingSample),
     /// Sequence gap marker — the recorder writes it in-stream.
+    /// Payload semantics (shared with `Backpressure`): `[from_seq, to_seq]`
+    /// is the covered (missing) range **inclusive**; the next event on the
+    /// stream must be `to_seq + 1` (the replay tracker advances exactly
+    /// there).
     Gap {
         /// Timestamps of detection.
         ts: Ts,
-        /// Last sequence seen before the gap.
+        /// First missing sequence.
         from_seq: u64,
-        /// First sequence seen after the gap.
+        /// Last missing sequence (next seen = `to_seq + 1`).
+        to_seq: u64,
+    },
+    /// Recorder-side backpressure marker (design R2): the recorder dropped
+    /// `dropped_count` events over the seq range [from_seq, to_seq] —
+    /// written instead of the lost events, so a stream never contains a
+    /// silent hole of our own making.
+    Backpressure {
+        /// Timestamps of detection.
+        ts: Ts,
+        /// How many events were dropped.
+        dropped_count: u64,
+        /// First dropped sequence.
+        from_seq: u64,
+        /// Last dropped sequence.
         to_seq: u64,
     },
 }
@@ -229,6 +258,7 @@ pub fn event_encoded_len(ev: &WireEvent) -> usize {
         WireEvent::RefPrice(_) => 16,
         WireEvent::Funding(_) => 8,
         WireEvent::Gap { .. } => 16,
+        WireEvent::Backpressure { .. } => 24,
     };
     EVENT_PREFIX_SIZE + payload
 }
@@ -277,6 +307,7 @@ pub fn encode_event(ev: &WireEvent, out: &mut [u8]) -> Result<usize, EncodeError
         WireEvent::RefPrice(r) => (WireKind::RefPrice as u8, 0, r.ts, 0, 0),
         WireEvent::Funding(f) => (WireKind::Funding as u8, 0, f.ts, 0, 0),
         WireEvent::Gap { ts, .. } => (WireKind::Gap as u8, 0, *ts, 0, 0),
+        WireEvent::Backpressure { ts, .. } => (WireKind::Backpressure as u8, 0, *ts, 0, 0),
     };
 
     // Prefix (44 B): kind(1) flags(1) pad(2) ts(24) seq(8) cross(8)
@@ -340,6 +371,17 @@ pub fn encode_event(ev: &WireEvent, out: &mut [u8]) -> Result<usize, EncodeError
             out[off..off + 8].copy_from_slice(&from_seq.to_le_bytes());
             out[off + 8..off + 16].copy_from_slice(&to_seq.to_le_bytes());
             off += 16;
+        }
+        WireEvent::Backpressure {
+            dropped_count,
+            from_seq,
+            to_seq,
+            ..
+        } => {
+            out[off..off + 8].copy_from_slice(&dropped_count.to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&from_seq.to_le_bytes());
+            out[off + 16..off + 24].copy_from_slice(&to_seq.to_le_bytes());
+            off += 24;
         }
     }
     debug_assert_eq!(off, total);
@@ -562,6 +604,25 @@ pub fn decode_event(buf: &[u8]) -> Result<(WireEvent, usize), DecodeError> {
                 to_seq,
             }
         }
+        WireKind::Backpressure => {
+            let need = off + 24;
+            if buf.len() < need {
+                return Err(DecodeError::UnexpectedEof {
+                    need,
+                    have: buf.len(),
+                });
+            }
+            let dropped_count = u64::from_le_bytes(buf[off..off + 8].try_into().expect("8 bytes"));
+            let from_seq = u64::from_le_bytes(buf[off + 8..off + 16].try_into().expect("8 bytes"));
+            let to_seq = u64::from_le_bytes(buf[off + 16..off + 24].try_into().expect("8 bytes"));
+            off += 24;
+            WireEvent::Backpressure {
+                ts,
+                dropped_count,
+                from_seq,
+                to_seq,
+            }
+        }
     };
     Ok((ev, off))
 }
@@ -571,6 +632,28 @@ mod tests {
     use super::*;
     use crate::WireKind;
     use dte_core::events::SnapshotKind;
+
+    /// Wire BYTE layout is pinned by constants — not by in-memory sizes
+    /// (see the size-assert comment above). Changing any of these breaks
+    /// recorded archives; this test must fail first, loudly.
+    #[test]
+    fn wire_layout_consts_pinned() {
+        assert_eq!(EVENT_PREFIX_SIZE, 44);
+        assert_eq!(UPDATE_WIRE_SIZE, 18);
+        // Payload lengths per kind (prefix excluded).
+        assert_eq!(
+            event_encoded_len(&sample_events()[8]) - EVENT_PREFIX_SIZE,
+            8
+        ); // Funding
+        assert_eq!(
+            event_encoded_len(&sample_events()[9]) - EVENT_PREFIX_SIZE,
+            16
+        ); // Gap
+        assert_eq!(
+            event_encoded_len(&sample_events()[10]) - EVENT_PREFIX_SIZE,
+            24
+        ); // Backpressure
+    }
 
     /// Deterministic mixed stream covering every kind, both snapshot kinds
     /// on large batches, all aggressor variants, delete/add/set paths.
@@ -675,6 +758,12 @@ mod tests {
                 ts,
                 from_seq: 4242,
                 to_seq: 5000,
+            },
+            WireEvent::Backpressure {
+                ts,
+                dropped_count: 17,
+                from_seq: 10_000,
+                to_seq: 10_016,
             },
         ]
     }
