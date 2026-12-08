@@ -366,6 +366,7 @@ name = "dte-alpha"
 version = "0.1.0"
 dependencies = [
  "criterion",
+ "dte-backtester",
  "dte-core",
  "dte-recfmt",
  "dte-venue",

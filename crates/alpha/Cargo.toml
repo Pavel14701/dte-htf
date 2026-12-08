@@ -11,4 +11,10 @@ dte-recfmt = { path = "../recfmt" }
 
 [dev-dependencies]
 dte-venue = { path = "../venue" }
+dte-backtester = { path = "../backtester" }
 criterion.workspace = true
+
+[[bench]]
+name = "features_bench"
+harness = false
+

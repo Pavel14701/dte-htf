@@ -405,7 +405,7 @@ fn three_day_soak() {
     assert_eq!(report1.structural_violations, 0);
     assert_eq!(
         report1.summary.snapshots_applied,
-        (total / 1_000) as u64,
+        (total / 1_000),
         "Replace snapshot cadence"
     );
     assert_eq!(

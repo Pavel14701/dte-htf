@@ -12,3 +12,7 @@ dte-recfmt = { path = "../recfmt" }
 [dev-dependencies]
 dte-venue = { path = "../venue" }
 criterion.workspace = true
+
+[[bench]]
+name = "sim_replay_thousand"
+harness = false
