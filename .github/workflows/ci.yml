@@ -5,6 +5,15 @@
 # Gates run in BOTH profiles: debug (overflow-checks on) and release
 # (overflow wraps silently — the checked-arithmetic policy must hold where
 # it matters, i.e. in prod-shaped builds).
+#
+# ALL jobs pin rustc 1.88.0 via RUSTUP_TOOLCHAIN (overrides
+# rust-toolchain.toml). Reason: dtolnay/rust-toolchain@stable exports
+# RUSTUP_TOOLCHAIN=stable, which would run fmt/clippy on rustfmt/clippy
+# versions DIFFERENT from the local dev toolchain (1.88) — fmt --check
+# fails on style_edition drift between 1.88 and 1.100 (observed 2026-12-08,
+# run 48084273940). Pinned everywhere = CI matches local exactly.
+# The determinism "stable" leg overrides this per-job to keep the
+# cross-compiler property under test.
 name: ci
 
 on:
@@ -16,6 +25,7 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTUP_TOOLCHAIN: "1.88.0"
 
 jobs:
   test:
@@ -25,9 +35,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable # honors rust-toolchain.toml (1.88.0)
+      - uses: dtolnay/rust-toolchain@1.88.0
         with:
-          components: clippy
+          components: clippy, rustfmt
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -49,9 +59,9 @@ jobs:
         toolchain: [stable, 1.88.0]
     runs-on: ubuntu-latest
     env:
-      # REQUIRED: rust-toolchain.toml pins 1.88.0 and would otherwise
-      # override the matrix toolchain — both legs would collapse into one
-      # version and the gate would pass without comparing anything.
+      # REQUIRED: per-job override of the workspace-level pin — both legs
+      # would otherwise collapse into 1.88.0 and the gate would pass
+      # without comparing anything.
       RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@v4
@@ -94,7 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo bench --workspace --no-run
 
   proptest-100k:
@@ -102,7 +112,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.88.0
       - run: cargo test --workspace --release
         env:
           DTE_PROPTEST_CASES: "100000"
