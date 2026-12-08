@@ -1,0 +1,23 @@
+[package]
+name = "dte-okx-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Own workspace — never built by the root workspace or CI. Run manually:
+#   cargo +nightly fuzz run okx_parse -s none -- -max_total_time=86400
+[workspace]
+
+[dependencies]
+dte-okx = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "okx_parse"
+path = "fuzz_targets/okx_parse.rs"
+test = false
+doc = false
+benchmark = false

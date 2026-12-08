@@ -15,6 +15,11 @@
 //! wrap. Staging deployment (Linux VPS): chrony with `rtcsync` disabled,
 //! hardware timestamping where available; this manager consumes
 //! `chronyc tracking` offsets every second.
+//!
+//! Also home of [`MonotonicNs`] (PR №3a, `docs/bybit_adapter_design.md`
+//! B3): the only clock allowed for feed-adapter `ts_local` stamps.
+
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Number of trackable clock sources (venue feeds + system clock) — small
 /// fixed array, no heap. `SourceId` must be `< MAX_SYNC_SOURCES`; out-of-range
@@ -189,6 +194,67 @@ fn source_out_of_range(raw: usize) -> ! {
     );
 }
 
+/// Monotonic unix-anchored nanosecond clock (PR №3a, design B3).
+///
+/// The unix anchor is captured **once** (first use) together with a
+/// `std::time::Instant` reference; every reading afterwards is
+/// `anchor + Instant::elapsed()`. An NTP step moves the wall clock but not
+/// `Instant`, so a latency delta computed from two readings is pure
+/// monotonic time — per-read `SystemTime::now()` would jump and corrupt
+/// the latency math. **This is the only clock allowed for `Ts.local_ns`**
+/// in feed adapters; adapters must capture it immediately after a socket
+/// read and before any parsing (stamp-then-parse).
+///
+/// Arithmetic is saturating, mirroring the [`TimeSyncManager`] policy: a
+/// reading ~292 years past the anchor clamps to `i64::MAX` instead of
+/// panicking or wrapping.
+#[derive(Debug)]
+pub struct MonotonicNs {
+    anchor_unix_ns: i64,
+    instant: Instant,
+}
+
+impl MonotonicNs {
+    /// New clock: unix anchor and monotonic reference captured together.
+    pub fn new() -> MonotonicNs {
+        // Clock before the epoch is pathological (broken host clock); an
+        // anchor of 0 keeps readings monotonic, which is the property B3
+        // actually depends on.
+        let anchor_unix_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as i64)
+            .unwrap_or(0);
+        MonotonicNs {
+            anchor_unix_ns,
+            instant: Instant::now(),
+        }
+    }
+
+    /// Current time in unix-anchored ns — monotonic across calls.
+    #[inline]
+    pub fn now_ns(&self) -> i64 {
+        saturating_unix_ns(self.anchor_unix_ns, self.instant.elapsed().as_nanos())
+    }
+}
+
+impl Default for MonotonicNs {
+    fn default() -> Self {
+        MonotonicNs::new()
+    }
+}
+
+/// `anchor + elapsed_ns`, saturating. `elapsed_ns` is a `u128` from
+/// `Duration::as_nanos`; values beyond `i64::MAX` (reading > 292 years
+/// after the anchor) clamp instead of wrapping or panicking.
+fn saturating_unix_ns(anchor_unix_ns: i64, elapsed_ns: u128) -> i64 {
+    let elapsed = if elapsed_ns > i64::MAX as u128 {
+        i64::MAX
+    } else {
+        elapsed_ns as i64
+    };
+    anchor_unix_ns.saturating_add(elapsed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +331,43 @@ mod tests {
         // the checked paths are only honest if corruption cannot hide.
         let mut m = TimeSyncManager::new();
         m.record_offset(SourceId(255), 0);
+    }
+
+    #[test]
+    fn monotonic_clock_is_monotonic_across_reads() {
+        let c = MonotonicNs::new();
+        let mut prev = c.now_ns();
+        for _ in 0..10_000 {
+            let t = c.now_ns();
+            assert!(t >= prev, "clock went backwards: {prev} -> {t}");
+            prev = t;
+        }
+    }
+
+    #[test]
+    fn monotonic_clock_anchor_is_unix_ns() {
+        // The reading must be a plausible unix-ns timestamp — within one
+        // second of the wall clock at construction (the wall clock may
+        // step later; that is exactly what the anchor absorbs).
+        let c = MonotonicNs::new();
+        let wall = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("after epoch")
+            .as_nanos() as i64;
+        let t = c.now_ns();
+        assert!(
+            (t - wall).abs() < 1_000_000_000,
+            "anchor drifted from wall clock by more than 1 s: {t} vs {wall}"
+        );
+    }
+
+    #[test]
+    fn monotonic_clock_saturates_far_future_not_panics() {
+        // Elapsed beyond i64::MAX ns (~292 years): clamp, never wrap/panic.
+        assert_eq!(saturating_unix_ns(0, (i64::MAX as u128) + 1), i64::MAX);
+        // anchor + huge elapsed saturates at i64::MAX.
+        assert_eq!(saturating_unix_ns(i64::MAX - 5, 100), i64::MAX);
+        // Ordinary values pass through exactly.
+        assert_eq!(saturating_unix_ns(1_000, 42), 1_042);
     }
 }

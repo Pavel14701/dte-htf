@@ -1,0 +1,21 @@
+[package]
+name = "dte-okx"
+description = "OKX v5 adapter (PR 3b): second venue for reference price. WS public books/trades/funding-rate, explicit action snapshot|update + seqId/prevSeqId mapping (docs-verified; no books500 channel exists), MonotonicNs timestamps, backpressure-with-liveness (same pattern as dte-bybit). Emits venue-agnostic FeedItem over VenueFeed."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+dte-venue = { path = "../venue" }
+dte-recfmt = { path = "../recfmt" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "0.24", features = ["native-tls"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "parse_map"
+harness = false

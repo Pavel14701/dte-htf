@@ -10,9 +10,14 @@ pub struct VenueId(pub u8);
 impl VenueId {
     /// Primary venue (Bybit) — see `docs/venue.md`.
     pub const BYBIT: VenueId = VenueId(1);
-    /// Reference/second venue, assigned in PR №3.
+    /// Reference/second venue, assigned in PR №3 (OKX — PR 3b).
     pub const REFERENCE: VenueId = VenueId(2);
 }
+
+/// Venue slots tracked by the cross-venue reference-price combiner
+/// (`reference::ReferencePrice`, PR 3b). Two venues = primary + reference
+/// (`HTF_PLAN` I.2 fair-value input, v1).
+pub const MAX_REFERENCE_VENUES: usize = 2;
 
 /// Symbol identifier within a venue registry. Mapping id ↔ venue-specific
 /// symbol string lives in the adapter config, never in the hot path.

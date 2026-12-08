@@ -9,6 +9,7 @@ publish.workspace = true
 dte-core.workspace = true
 dte-recfmt = { path = "../recfmt" }
 dte-venue = { path = "../venue" } # `record()` takes `&FeedItem` — a real dep, not dev-only
+dte-bybit = { path = "../bybit" }
 
 [dev-dependencies]
 criterion.workspace = true
@@ -16,3 +17,7 @@ criterion.workspace = true
 [[bench]]
 name = "record_bench"
 harness = false
+
+[[bin]]
+name = "record_live"
+path = "src/bin/record_live.rs"

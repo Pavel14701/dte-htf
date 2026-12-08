@@ -12,7 +12,7 @@ Deterministic HFT market-making research & runtime. Master blueprint: `HTF_PLAN.
 | `crates/recfmt` | Wire format (`docs/recorder_design.md`): FileHeader 24B, ChunkHeader 32B + CRC32, событие 44B+payload, LE, явный pad, Gap inline | PR №2 (в работе) |
 | `crates/recorder` | Zero-loss recorder (ротация 512MB/1ч на границе события, чанки 65 536, `.idx`, crash recovery = truncate хвоста, Backpressure-маркеры) | PR 2a ✅ |
 | `crates/replay` | Replay-validator (monotonic seq, cross-book, dedup on-read, ApplySummary, chain-determinism multi-file, fuzz) | PR 2b ✅ |
-| `crates/bybit` | Bybit v5 adapter (WS L50/L1, aggTrades, REST snapshot) | PR №3 |
+| `crates/bybit` | Bybit v5 adapter (WS L50 + REST fallback, state machine, u/seq mapping, backpressure-with-liveness, real corpus) | PR 3a ✅ |
 
 ## Команды
 

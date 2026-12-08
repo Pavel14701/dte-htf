@@ -13,6 +13,7 @@ dte-recfmt = { path = "../recfmt" }
 criterion.workspace = true
 dte-recorder = { path = "../recorder" }
 dte-venue = { path = "../venue" }
+dte-bybit = { path = "../bybit" }
 
 [[bench]]
 name = "replay_bench"

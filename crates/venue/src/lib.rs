@@ -8,9 +8,11 @@
 #![warn(missing_docs)]
 
 pub mod feed;
+pub mod reference;
 pub mod synthetic;
 pub mod timesync;
 
-pub use feed::{DisconnectReason, FeedItem, SymbolId, VenueFeed, VenueId};
+pub use feed::{DisconnectReason, FeedItem, SymbolId, VenueFeed, VenueId, MAX_REFERENCE_VENUES};
+pub use reference::{ReferenceMid, ReferencePrice, ReferenceQuote};
 pub use synthetic::SyntheticFeed;
 pub use timesync::{SourceId, SyncState, TimeSyncManager, MAX_SYNC_SOURCES};

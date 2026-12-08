@@ -41,10 +41,18 @@ jobs:
     # (a final hash alone is blind when the archive ends with a Replace
     # snapshot) + the final hash as a smoke line. The compare job diffs
     # whole files — any mid-stream divergence fails the merge.
+    # Second leg is `stable` (floating): committed Cargo.lock keeps deps
+    # identical; stable-vs-pinned-1.88 is exactly the cross-compiler
+    # property under test. 1.85.0 dropped: proptest@1.12 requires 1.88.
     strategy:
       matrix:
-        toolchain: [1.85.0, 1.88.0]
+        toolchain: [stable, 1.88.0]
     runs-on: ubuntu-latest
+    env:
+      # REQUIRED: rust-toolchain.toml pins 1.88.0 and would otherwise
+      # override the matrix toolchain — both legs would collapse into one
+      # version and the gate would pass without comparing anything.
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master

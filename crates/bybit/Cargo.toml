@@ -1,0 +1,22 @@
+[package]
+name = "dte-bybit"
+description = "Bybit v5 adapter (PR 3a): WS L50/publicTrade/tickers + REST snapshot, Buffering→Syncing→Live state machine, u/seq mapping, MonotonicNs timestamps, reconnect with backoff. Emits venue-agnostic FeedItem (dte-core) over VenueFeed (dte-venue)."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+dte-venue = { path = "../venue" }
+dte-recfmt = { path = "../recfmt" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tungstenite = { version = "0.24", features = ["native-tls"] }
+ureq = { version = "2", features = ["native-tls", "json"] }
+
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "parse_map"
+harness = false

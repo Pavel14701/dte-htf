@@ -1,0 +1,23 @@
+[package]
+name = "dte-bybit-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+# Own workspace — never built by the root workspace or CI. Run manually:
+#   cargo +nightly fuzz run bybit_parse -s none -- -max_total_time=86400
+[workspace]
+
+[dependencies]
+dte-bybit = { path = ".." }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "bybit_parse"
+path = "fuzz_targets/bybit_parse.rs"
+test = false
+doc = false
+benchmark = false
