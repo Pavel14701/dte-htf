@@ -362,6 +362,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "dte-alpha"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "dte-core",
+ "dte-recfmt",
+ "dte-venue",
+]
+
+[[package]]
+name = "dte-backtester"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "dte-core",
+ "dte-recfmt",
+ "dte-venue",
+]
+
+[[package]]
 name = "dte-bybit"
 version = "0.1.0"
 dependencies = [
