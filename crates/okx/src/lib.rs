@@ -2,7 +2,7 @@
 //! cross-venue reference price).
 //!
 //! One [`OkxFeed`] = one instrument over one WS connection
-//! (`wss://ws.okx.com:8443/ws/v5/public`, channels `books` + `trades` +
+//! (`wss://ws.okx.com/ws/v5/public (port 443 — 8443 retired, live notice 64010)`, channels `books` + `trades` +
 //! `funding-rate`), producing venue-agnostic [`FeedItem`]s through the
 //! [`VenueFeed`] trait. This crate is the multi-venue proof: it MIRRORS
 //! the bybit adapter (PR 3a, `docs/bybit_adapter_design.md`) — same state

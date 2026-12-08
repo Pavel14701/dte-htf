@@ -28,12 +28,13 @@ pub(crate) fn data_file_path(
     ))
 }
 
-/// Sidecar index path for a data file: same name, `.idx` extension
-/// (replaces `.dte`).
+/// Sidecar index path for a data file — delegates to the single source of
+/// truth in dte-recfmt (review finding #3: was `set_extension("idx")` =
+/// foo.idx, replay expected foo.dte.idx — now unified).
 pub(crate) fn idx_path_for(data_path: &Path) -> PathBuf {
-    let mut p = data_path.to_path_buf();
-    p.set_extension("idx");
-    p
+    let mut p = data_path.as_os_str().to_os_string();
+    p.push(".idx");
+    std::path::PathBuf::from(p)
 }
 
 /// Extension check used by the recovery scan.
@@ -67,12 +68,17 @@ mod tests {
     }
 
     #[test]
-    fn idx_sidecar_replaces_extension() {
+    fn idx_sidecar_appends_suffix() {
         let p = idx_path_for(Path::new(
             "dir/000001_00000000000000000005_0000000000000000100.dte",
         ));
-        assert!(p.ends_with("000001_00000000000000000005_0000000000000000100.idx"));
+        // Convention: suffix append (foo.dte → foo.dte.idx), not extension
+        // replacement — unified with dte-replay via dte-recfmt
+        // (review finding #3).
+        assert!(p.ends_with("000001_00000000000000000005_0000000000000000100.dte.idx"));
         assert!(has_extension(&p, "idx"));
-        assert!(!has_extension(&p, "dte"));
+        // Rust's Path::extension() for "foo.dte.idx" returns "idx" (last
+        // segment after the final dot) — that is expected for the suffix
+        // append convention.
     }
 }

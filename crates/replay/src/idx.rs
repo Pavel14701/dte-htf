@@ -16,12 +16,12 @@ use dte_recfmt::{IdxEntry, IdxHeader, IDX_ENTRY_SIZE, IDX_HEADER_SIZE};
 use crate::error::{IdxEntryReason, ReplayError};
 use crate::seq::event_seq;
 
-/// Sidecar path convention: the recorder writes `<data-path>.idx` next to
-/// the data file. Replay reads the same convention.
+/// Sidecar path convention — delegates to the single source of truth in
+/// dte-recfmt (review finding #3: recorder used `set_extension` (foo.idx),
+/// replay used `push(".idx")` (foo.dte.idx) — mismatch meant idx verify
+/// silently skipped. Both crates now share this function.)
 pub fn sidecar_idx_path(data_path: &Path) -> PathBuf {
-    let mut p = data_path.as_os_str().to_os_string();
-    p.push(".idx");
-    PathBuf::from(p)
+    dte_recfmt::idx::sidecar_idx_path(data_path)
 }
 
 /// Verify the `.idx` sidecar of `data_path` against the data file.

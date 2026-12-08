@@ -35,7 +35,7 @@ use crate::report::{sharpe_x1000, FillRecord, RejectReason, RejectRecord, SimRep
 use crate::strategy::{Action, EventCtx, OpenOrderView, SimEvent, Strategy};
 use crate::synthetic::SyntheticScenario;
 
-/// One millisecond in ns — the rate-limit window.
+/// One second in ns — the rate-limit window.
 const RL_WINDOW_NS: i64 = 1_000_000_000;
 /// Funding payment divisor: `pos * mid_x2 * rate_e9 / (2 · 1e9)` — the
 /// `2` cancels the x2 mid domain, `1e9` the rate's fixed-point scale.

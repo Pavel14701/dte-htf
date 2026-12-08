@@ -156,10 +156,10 @@ impl Price {
     }
 
     /// Raw notional product in **1e-10 quote units** (price scale 1e-4 ×
-    /// qty scale 1e-6) — `i128` intermediate, overflow cannot occur for
-    /// venue-bounded values. **This is NOT USDT**: for a quote-currency
-    /// notional, divide by 1e10 at the display/reporting boundary only;
-    /// never on the hot path.
+    /// qty scale 1e-6) — `i128` intermediate (i64::MAX × i64::MAX fits
+    /// comfortably; overflow cannot occur for venue-bounded values).
+    /// **This is NOT USDT**: for a quote-currency notional, divide by
+    /// 1e10 at the display/reporting boundary only; never on the hot path.
     #[inline]
     pub fn notional_raw(self, qty: Qty) -> i128 {
         self.0 as i128 * qty.raw() as i128

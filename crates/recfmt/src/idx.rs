@@ -22,6 +22,16 @@ pub const IDX_ENTRY_SIZE: usize = 24;
 /// One index entry per this many data-file events (design D5).
 pub const IDX_EVERY: u32 = 1024;
 
+/// Sidecar index path convention (single source of truth — recorder AND
+/// replay MUST use this function): `<data-path>.idx` next to the data file.
+/// A `.dte` file `foo.dte` maps to `foo.dte.idx` (suffix append, not
+/// extension replacement — distinguishes compound extensions cleanly).
+pub fn sidecar_idx_path(data_path: &std::path::Path) -> std::path::PathBuf {
+    let mut p = data_path.as_os_str().to_os_string();
+    p.push(".idx");
+    std::path::PathBuf::from(p)
+}
+
 /// Per-file index header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IdxHeader {

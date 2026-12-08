@@ -44,9 +44,9 @@ pub fn list_dte_files(dir: &Path) -> Vec<PathBuf> {
 
 /// Sidecar path for a data file (`.dte` replaced by `.idx`).
 pub fn idx_path_of(data_path: &Path) -> PathBuf {
-    let mut p = data_path.to_path_buf();
-    p.set_extension("idx");
-    p
+    let mut p = data_path.as_os_str().to_os_string();
+    p.push(".idx");
+    std::path::PathBuf::from(p)
 }
 
 /// One fully verified chunk.

@@ -239,8 +239,8 @@ pub fn walk_archive(
         pos = payload_start + payload_len;
         chunk_index += 1;
     }
-    stats.chunks = chunk_index;
-    stats.apply_errors = ex.apply_errors();
+    stats.chunks += chunk_index;
+    stats.apply_errors += ex.apply_errors();
     Ok(())
 }
 

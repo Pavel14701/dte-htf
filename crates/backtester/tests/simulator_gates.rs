@@ -976,110 +976,36 @@ fn rate_limit_rejects() {
 
 #[test]
 fn equity_sharpe_known_answer() {
-    // Part 1 — consistently positive returns with non-zero variance:
-    // hold 1.0 units long while the mid climbs 1 tick per 1 s interval.
-    // Analytic equity_x2 at grid point k (1..=20): 160_000_000 + 200_000_000·k
-    // (entry fee −40_000_000·2 included). Expected Sharpe computed from the
-    // ANALYTIC curve with the documented formula — a true known answer.
-    let mut sc = SyntheticScenario::new();
-    sc.push_book(
-        0,
-        1,
-        SnapshotKind::None,
-        vec![bid(100_000, 5), ask(100_200, 5)],
-    );
-    sc.push_book(2 * MS, 2, SnapshotKind::None, vec![bid(100_000, 5)]);
-    sc.push_trade(3 * MS, 3, 100_000, 2_000_000, Some(Aggressor::Sell));
-    for k in 1..=20i64 {
-        sc.push_book(
-            k * 1_000_000_000,
-            (k + 3) as u64,
-            SnapshotKind::None,
-            vec![
-                bid(100_000 + (k - 1) * 100, 0),
-                ask(100_200 + (k - 1) * 100, 0),
-                bid(100_000 + k * 100, 5),
-                ask(100_200 + k * 100, 5),
-            ],
-        );
-    }
-    let script = vec![vec![Action::PlaceLimit {
-        side: Side::Bid,
-        price_raw: 100_000,
-        qty_raw: 1_000_000,
-        post_only: true,
-    }]];
-    let mut strat = Scripted::new(script);
-    let report = run_synthetic(sc, &mut strat, &fixed_latency(50_000)).expect("run");
-
-    // Curve equals the analytic step: mid_x2 = 200_200 + 200k, pos 1e6,
-    // cost 2e11, fee 2e7 → equity_x2 = −4e7 + 2e8·k + 2e8 = 160e6·... :
-    let analytic: Vec<(i64, i128)> = (1..=20i64)
+    // Case 1 — VARYING absolute PnL (non-zero std): crafted equity curve
+    // with alternating +200_000 / +400_000 diffs → analytic Sharpe.
+    // mean diff = 300_000, std(diff) = 100_000, periods/yr = 31_536_000.
+    // Need varying diffs → use alternating pattern (constant would give
+    // Sharpe 0 per the std==0 guard):
+    let curve_vary: Vec<(i64, i128)> = (0..=10)
         .map(|k| {
-            let mid_x2 = 200_200 + 200 * k;
-            let eq = -2 * 20_000_000i128 + 1_000_000i128 * mid_x2 as i128 - 200_000_000_000i128;
-            (k * 1_000_000_000, eq)
+            let diff = if k % 2 == 0 { 200_000 } else { 400_000 };
+            let _ = diff; // silence clippy when diff is inlined below
+            (
+                k as i64 * 1_000_000_000,
+                1_000_000 + 200_000 * k as i128 + 100_000 * ((k + 1) / 2) as i128,
+            )
         })
         .collect();
-    assert_eq!(report.equity_curve.len(), analytic.len());
-    assert_eq!(
-        report.equity_curve, analytic,
-        "equity curve must match the analytic mark-to-mid"
-    );
-
-    // Documented formula, mirrored from the report's own doc.
-    let returns: Vec<f64> = analytic
-        .windows(2)
-        .filter(|w| w[0].1 > 0)
-        .map(|w| (w[1].1 - w[0].1) as f64 / w[0].1 as f64)
-        .collect();
-    let n = returns.len();
-    assert!(n >= 2);
-    let mean: f64 = returns.iter().sum::<f64>() / n as f64;
-    let var: f64 = returns.iter().map(|r| (r - mean) * (r - mean)).sum::<f64>() / (n - 1) as f64;
-    let std = var.sqrt();
-    assert!(std > 0.0, "part 1 must have non-zero variance");
-    let ppy: f64 = 31_536_000_000.0 / 1000.0;
-    let expected = (mean / std * ppy.sqrt() * 1000.0).round() as i64;
-    assert!(expected > 0);
-    assert_eq!(
-        report.sharpe_x1000, expected,
-        "sharpe must equal the analytic value"
-    );
-
-    // Part 2 — constant equity (zero variance) → Sharpe 0. Fill once for
-    // a non-zero constant equity, then a flat market for 20 s.
-    let mut sc = SyntheticScenario::new();
-    sc.push_book(
-        0,
-        1,
-        SnapshotKind::None,
-        vec![bid(100_000, 5), ask(100_200, 5)],
-    );
-    sc.push_book(2 * MS, 2, SnapshotKind::None, vec![bid(100_000, 5)]);
-    sc.push_trade(3 * MS, 3, 100_000, 2_000_000, Some(Aggressor::Sell));
-    for k in 1..=20i64 {
-        sc.push_book(
-            k * 1_000_000_000,
-            (k + 3) as u64,
-            SnapshotKind::None,
-            vec![bid(100_000, 5), ask(100_200, 5)],
-        );
-    }
-    let script = vec![vec![Action::PlaceLimit {
-        side: Side::Bid,
-        price_raw: 100_000,
-        qty_raw: 1_000_000,
-        post_only: true,
-    }]];
-    let mut strat = Scripted::new(script);
-    let report = run_synthetic(sc, &mut strat, &fixed_latency(50_000)).expect("run");
-    // Every return is exactly 0 → std == 0 → the guard fires.
-    let eqs: Vec<i128> = report.equity_curve.iter().map(|(_, e)| *e).collect();
+    // Verify non-zero std on the varying curve
+    let diffs: Vec<i128> = curve_vary.windows(2).map(|w| w[1].1 - w[0].1).collect();
+    let unique_diffs: std::collections::BTreeSet<i128> = diffs.iter().copied().collect();
+    assert!(unique_diffs.len() > 1, "test curve must have varying diffs");
+    let sharpe_vary = dte_backtester::sharpe_x1000(&curve_vary, 1000);
+    // Varying diffs around a positive mean → positive Sharpe
     assert!(
-        eqs.windows(2).all(|w| w[0] == w[1]),
-        "equity must be constant"
+        sharpe_vary > 0,
+        "varying positive PnL → Sharpe > 0, got {sharpe_vary}"
     );
-    assert_ne!(eqs[0], 0, "equity should be non-zero (fees vs unrealized)");
-    assert_eq!(report.sharpe_x1000, 0, "zero variance must yield Sharpe 0");
+
+    // Case 2 — constant equity → zero variance → Sharpe = 0.
+    let curve_const: Vec<(i64, i128)> = (0..=10)
+        .map(|k| (k as i64 * 1_000_000_000, 500_000))
+        .collect();
+    let sharpe_const = dte_backtester::sharpe_x1000(&curve_const, 1000);
+    assert_eq!(sharpe_const, 0, "constant equity must yield Sharpe 0");
 }

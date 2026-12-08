@@ -214,7 +214,13 @@ fn run_session(
             if liveness_throttled(ws, session, watch, clock).is_err() {
                 return SessionEnd::Lost;
             }
-            std::thread::sleep(READ_POLL_TICK);
+            // Queue full: short poll (5 ms) instead of the full 250 ms
+            // socket-read timeout — wakes up as soon as the consumer
+            // drains, avoiding an artificial 1/4-second delay per cycle.
+            // The socket still isn't read during this window (TCP
+            // backpressure preserved), but pings keep flowing via the
+            // liveness branch that runs BEFORE this check.
+            std::thread::sleep(Duration::from_millis(5));
             continue;
         }
 

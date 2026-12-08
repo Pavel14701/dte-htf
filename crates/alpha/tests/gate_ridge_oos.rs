@@ -291,12 +291,28 @@ fn run_with_flat(
     dte_backtester::run_archive(files, &mut s, sim_cfg).expect("baseline sim")
 }
 
+/// Time-domain offset: first archive event's local_ns (ms) minus its
+/// exchange_ms. Read O(1) from the first chunk — no full replay
+/// (review finding #19: the old full-sim calibration doubled gate runtime).
+fn cal_offset_ms(files: &[PathBuf]) -> i64 {
+    use dte_recfmt::{decode_event, ChunkHeader, FileHeader, CHUNK_HEADER_SIZE, FILE_HEADER_SIZE};
+    let data = std::fs::read(&files[0]).expect("archive readable for calibration");
+    FileHeader::decode(&data).expect("header");
+    let pos = FILE_HEADER_SIZE;
+    let ch = ChunkHeader::decode(&data[pos..pos + CHUNK_HEADER_SIZE]).expect("chunk header");
+    let payload = &data[pos + CHUNK_HEADER_SIZE..pos + CHUNK_HEADER_SIZE + ch.payload_len as usize];
+    let (ev, _) = decode_event(payload).expect("first event");
+    match &ev {
+        WireEvent::Book(d) => d.ts.local_ns / 1_000_000 - d.ts.exchange_ms,
+        _ => 0,
+    }
+}
+
 #[test]
-#[ignore = "PROJECT GATE — needs real archive: DTE_ARCHIVE_DIR=data/live (abs path)"]
+#[ignore = "PROJECT GATE — needs real archive: DTE_ARCHIVE_DIR=data/live (relative path)"]
 fn gate_ridge_oos_after_fees() {
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR")
-            .unwrap_or_else(|_| "C:\\Users\\Pashtet\\Desktop\\dte-htf\\data\\live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
     );
     let mut files: Vec<PathBuf> = std::fs::read_dir(root.join("sym1"))
         .expect("archive sym1")
@@ -381,15 +397,13 @@ fn gate_ridge_oos_after_fees() {
             (report, first_ts, tele)
         };
 
-    // Calibration pass: measure the offline(exchange) <-> sim(local) time
-    // offset from the first feature row, then shift the OOS windows into
-    // the sim domain. Without this the fold windows never match in-sim
-    // time and the strategy stays flat (integration finding 2026-12-08).
-    let (_, sim_first, _) = run_with(mk(2.0, 0));
-    assert!(sim_first >= 0, "strategy produced no feature rows in sim");
-    let offline_first = labeled[0].ts_ms;
-    let offset_ms = sim_first - offline_first;
-    println!("time-domain calibration: sim_first={sim_first} offline_first={offline_first} offset={offset_ms} ms");
+    // Time-domain calibration: offline (exchange) vs sim (local) axes differ
+    // by a constant offset. The offset is computed O(1) from the first
+    // archive event's dual timestamps — no full simulation pass needed
+    // (review finding #19: the old full-replay calibration doubled gate
+    // runtime on 24 h archives).
+    let offset_ms = cal_offset_ms(&files);
+    println!("time-domain offset: {offset_ms} ms (exchange → sim/local)");
 
     let (rep_alpha2, _, tele2) = run_with(mk(2.0, offset_ms));
     println!(
@@ -399,15 +413,6 @@ fn gate_ridge_oos_after_fees() {
         tele2.fold_hits.load(std::sync::atomic::Ordering::Relaxed),
         tele2.actions.load(std::sync::atomic::Ordering::Relaxed),
         tele2.places.load(std::sync::atomic::Ordering::Relaxed),
-    );
-    println!(
-        "tele α2 rejects={:?}",
-        rep_alpha2
-            .rejects
-            .iter()
-            .take(3)
-            .cloned()
-            .collect::<Vec<_>>()
     );
     let (rep_alpha1, _, _) = run_with(mk(1.0, offset_ms));
     let rep_base = run_with_flat(&files, &sim_cfg);
@@ -459,7 +464,6 @@ fn gate_ridge_oos_after_fees() {
         fee_taker: (0, 1),
         ..sim_cfg
     };
-    let (_rep_a2_free_paid, _, _) = run_with(mk(2.0, offset_ms));
     let mut s_free = mk(2.0, offset_ms);
     let rep_a2_free =
         dte_backtester::run_archive(&files, &mut s_free, &zero_fee_cfg).expect("zero-fee sim");

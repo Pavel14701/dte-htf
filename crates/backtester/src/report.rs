@@ -164,12 +164,13 @@ pub fn sharpe_x1000(curve: &[(i64, i128)], return_interval_ms: i64) -> i64 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
     let mut returns: Vec<f64> = Vec::with_capacity(curve.len());
+    // Absolute PnL diffs (raw quote units → f64), NOT relative returns.
+    // Relative returns (Δ/E_{i-1}) explode when equity ≈ 0 (start of test,
+    // fees dipping below zero): a +$0.01 change on $0.01 base yields a
+    // +100% return that poisons the std. Gate harness (gate_ridge_oos.rs)
+    // uses the same absolute-diff convention.
     for window in curve.windows(2) {
-        let base = window[0].1;
-        if base <= 0 {
-            continue;
-        }
-        let r = (window[1].1 - base) as f64 / base as f64;
+        let r = (window[1].1 - window[0].1) as f64;
         returns.push(r);
         sum += r;
         count += 1;
