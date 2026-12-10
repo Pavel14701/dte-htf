@@ -7,3 +7,15 @@ publish.workspace = true
 
 [dependencies]
 dte-core.workspace = true
+
+[dev-dependencies]
+criterion.workspace = true
+# Required by the OMS property gate (`order_ledger_proptest`): «позиция =
+# сумма fills; нет двух активных с одним clOrdId; cancel после fill не
+# меняет позицию» (HTF_PLAN III.2). Already a workspace dependency
+# (dte-core / dte-pricing gates use it) — not a new external dependency.
+proptest.workspace = true
+
+[[bench]]
+name = "order_ledger"
+harness = false

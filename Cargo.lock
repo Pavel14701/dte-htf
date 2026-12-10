@@ -421,7 +421,9 @@ dependencies = [
 name = "dte-oms"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "dte-core",
+ "proptest",
 ]
 
 [[package]]
@@ -471,7 +473,9 @@ dependencies = [
 name = "dte-risk"
 version = "0.1.0"
 dependencies = [
+ "criterion",
  "dte-core",
+ "proptest",
 ]
 
 [[package]]
