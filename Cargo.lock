@@ -461,6 +461,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dte-strategy"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "dte-alpha",
+ "dte-backtester",
+ "dte-core",
+ "dte-pricing",
+ "dte-recfmt",
+ "dte-venue",
+ "proptest",
+]
+
+[[package]]
 name = "dte-venue"
 version = "0.1.0"
 dependencies = [

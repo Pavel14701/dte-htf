@@ -1,0 +1,28 @@
+[package]
+name = "dte-strategy"
+description = "Strategy engine (Этап II.4): state machine (Flat/Quote/Shield/Flatten), direction-aware signal MM, inventory cap, STP, hysteresis. Drives the backtester via dte-backtester Strategy trait."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+dte-recfmt = { path = "../recfmt" }
+dte-alpha = { path = "../alpha" }
+dte-pricing = { path = "../pricing" }
+# Regular dependency (not dev): `impl Strategy for SignalStrategy` lives in
+# this crate's src — against a dev-dependency the impl would compile only
+# inside our own tests and stay invisible to every downstream consumer
+# (the orchestrator needs `SignalStrategy: dyn Strategy` for run_archive).
+dte-backtester = { path = "../backtester" }
+
+[dev-dependencies]
+dte-venue = { path = "../venue" }
+criterion.workspace = true
+# proptest is already a workspace dependency (dte-core / dte-pricing gates
+# use it); the S6 gate table pins the `stp_never_crosses` invariant.
+proptest.workspace = true
+
+[[bench]]
+name = "strategy_on_event"
+harness = false
