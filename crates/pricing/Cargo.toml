@@ -1,0 +1,23 @@
+[package]
+name = "dte-pricing"
+description = "Pricing engine (PR 10 / Этап II.3): multi-level Microprice, signal fusion → fair value, GLFT optimal quotes, P(Fill) parametric model, adverse-selection correction. Consumes dte-core book + dte-alpha features."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
+dte-recfmt = { path = "../recfmt" }
+dte-alpha = { path = "../alpha" }
+
+[dev-dependencies]
+dte-venue = { path = "../venue" }
+dte-backtester = { path = "../backtester" }
+criterion.workspace = true
+# proptest is already a workspace dependency (dte-core gates use it); the
+# P6 gate table pins proptest invariants for microprice / GLFT / P(Fill).
+proptest.workspace = true
+
+[[bench]]
+name = "microprice_bench"
+harness = false
