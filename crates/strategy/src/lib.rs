@@ -34,4 +34,7 @@ pub mod quote;
 
 pub use config::{Regime, StrategyConfig};
 pub use engine::{apply_book_to, wire_from_sim, SignalStrategy, MARKOUT_HORIZON_NS};
+
+pub mod evaluation;
+pub use evaluation::{evaluate, CapacityPoint, EvaluationReport, RegimeStats, TaggedFill};
 pub use quote::{quantize_qty, quote_qty, reduce_qty, two_sided_quotes};
