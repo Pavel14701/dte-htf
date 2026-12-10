@@ -1,0 +1,9 @@
+[package]
+name = "dte-risk"
+description = "Risk limits and kill switches (Этап III.3): position limits, drawdown kill switch (velocity), VaR-lite, exposure tracker."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true

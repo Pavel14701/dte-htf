@@ -418,6 +418,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dte-oms"
+version = "0.1.0"
+dependencies = [
+ "dte-core",
+]
+
+[[package]]
 name = "dte-pricing"
 version = "0.1.0"
 dependencies = [
@@ -458,6 +465,13 @@ dependencies = [
  "dte-recfmt",
  "dte-recorder",
  "dte-venue",
+]
+
+[[package]]
+name = "dte-risk"
+version = "0.1.0"
+dependencies = [
+ "dte-core",
 ]
 
 [[package]]

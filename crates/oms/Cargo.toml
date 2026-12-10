@@ -1,0 +1,9 @@
+[package]
+name = "dte-oms"
+description = "Order Management System (Этап III.2): order lifecycle, idempotency via clOrdId, partial fills, reconciliation."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+dte-core.workspace = true
