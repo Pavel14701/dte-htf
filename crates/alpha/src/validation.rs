@@ -12,6 +12,13 @@
 //! * [`block_bootstrap_pvalue`] — circular block bootstrap one-sided
 //!   p-value on the strategy-minus-baseline difference series.
 //! * [`pearson_ic`] — information coefficient IC(feature, label).
+//! * [`brier_score`] / [`log_loss`] / [`reliability_bins`] / [`ece`] /
+//!   [`roc_auc`] / [`precision_recall_at`] — probabilistic classification
+//!   metrics on predicted probabilities vs binary outcomes: Brier score,
+//!   clamped log-loss, equal-width reliability bins, Expected Calibration
+//!   Error (the numeric P6 gate: ECE < 0.05 for P(Fill) calibration),
+//!   rank-based ROC AUC (Mann–Whitney U), and precision/recall at a
+//!   threshold.
 //!
 //! All functions are pure and deterministic (seeded xorshift64* where
 //! randomness is needed; `f64::total_cmp` for float ordering).
@@ -443,6 +450,277 @@ pub fn pearson_ic(x: &[f64], y: &[f64]) -> Option<f64> {
         return None;
     }
     Some(cov / (vx * vy).sqrt())
+}
+
+/// Clamp floor/ceiling applied to each predicted probability in
+/// [`log_loss`] BEFORE taking `ln` — keeps the loss finite (no `−inf`,
+/// no NaN) when a prediction saturates at 0 or 1.
+const LOG_LOSS_EPS: f64 = 1e-15;
+
+/// One equal-width reliability bin (see [`reliability_bins`]).
+///
+/// Bins partition `[0, 1]` into `n_bins` equal-width intervals
+/// (`[b/w, (b+1)/w)` with the last bin closed at 1.0). An **empty** bin
+/// (`count == 0`) carries `mean_p = freq_y = 0.0` — callers must skip
+/// empty bins when drawing a reliability diagram or recomputing ECE.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReliabilityBin {
+    /// Mean predicted probability in the bin (0.0 when the bin is empty).
+    pub mean_p: f64,
+    /// Empirical frequency of the positive class in the bin (0.0 when
+    /// the bin is empty).
+    pub freq_y: f64,
+    /// Number of observations in the bin (0 for an empty bin).
+    pub count: usize,
+}
+
+/// Shared input validation for the probabilistic classification metrics:
+/// equal slice lengths, non-empty, every `p ∈ [0, 1]` (NaN rejected by
+/// the range check), every outcome exactly 0 or 1.
+///
+/// Convention for this module: contract violations **panic** (same style
+/// as [`block_bootstrap_pvalue`] / [`pbo_cscv`]) — these metrics are gate
+/// arithmetic, and a silently wrong number is worse than a loud crash.
+fn validate_prob_labels(p: &[f64], y01: &[u8]) {
+    assert_eq!(p.len(), y01.len(), "probability/outcome length mismatch");
+    assert!(!p.is_empty(), "empty probability slice");
+    for (i, &v) in p.iter().enumerate() {
+        assert!((0.0..=1.0).contains(&v), "p[{i}] = {v} outside [0, 1]");
+    }
+    for (i, &y) in y01.iter().enumerate() {
+        assert!(y == 0 || y == 1, "y01[{i}] = {y} not binary");
+    }
+}
+
+/// Brier score — mean squared error of probabilistic predictions:
+/// `(1/N)·Σ (pᵢ − yᵢ)²`. In `[0, 1]`; 0 for perfect predictions, 1 for
+/// the perfect anti-predictions, `base_rate·(1 − base_rate)` for the
+/// constant base-rate predictor (which is why Brier alone cannot detect
+/// class-imbalance blindness — see [`roc_auc`]).
+///
+/// # Panics
+/// Panics unless lengths match, the slices are non-empty, every
+/// `p ∈ [0, 1]`, and every `y ∈ {0, 1}` (see [`validate_prob_labels`]).
+#[must_use]
+pub fn brier_score(p: &[f64], y01: &[u8]) -> f64 {
+    validate_prob_labels(p, y01);
+    let mut sum = 0.0;
+    for (i, &v) in p.iter().enumerate() {
+        let d = v - y01[i] as f64;
+        sum += d * d;
+    }
+    sum / p.len() as f64
+}
+
+/// Log-loss (binary cross-entropy):
+/// `(1/N)·Σ −[yᵢ·ln pᵢ + (1−yᵢ)·ln(1−pᵢ)]`.
+///
+/// Each `pᵢ` is clamped into `[1e-15, 1 − 1e-15]` **before** the
+/// logarithm (`p = 1.0` with `y = 1` must score ≈ 0, not `−inf`).
+/// Lower is better; the uniform predictor `p = 0.5` scores exactly
+/// `ln 2 ≈ 0.6931`.
+///
+/// # Panics
+/// Panics under the [`validate_prob_labels`] contract (same lengths,
+/// non-empty, `p ∈ [0, 1]`, `y ∈ {0, 1}`).
+#[must_use]
+pub fn log_loss(p: &[f64], y01: &[u8]) -> f64 {
+    validate_prob_labels(p, y01);
+    let mut sum = 0.0;
+    for (i, &v) in p.iter().enumerate() {
+        let pc = v.clamp(LOG_LOSS_EPS, 1.0 - LOG_LOSS_EPS);
+        let y = y01[i] as f64;
+        sum -= y * pc.ln() + (1.0 - y) * (1.0 - pc).ln();
+    }
+    sum / p.len() as f64
+}
+
+/// Equal-width reliability bins on `[0, 1]` for calibration diagnostics.
+///
+/// Exactly the binning used by [`ece`] (both delegate to the private
+/// [`equal_width_bins`] helper, so the two can never diverge). Bin `b`
+/// collects observations with `p ∈ [b/w, (b+1)/w)`, `w = 1/n_bins`;
+/// `p = 1.0` falls into the last bin. Returns exactly `n_bins` entries;
+/// empty bins have `count == 0` and `mean_p = freq_y = 0.0` (skip them
+/// when plotting — a 0/0 point is meaningless, not "perfectly
+/// calibrated at 0").
+///
+/// # Panics
+/// Panics under the [`validate_prob_labels`] contract, or when
+/// `n_bins` is outside `1..=10_000` (the sanity bound keeps the
+/// accumulator allocation finite).
+#[must_use]
+pub fn reliability_bins(p: &[f64], y01: &[u8], n_bins: usize) -> Vec<ReliabilityBin> {
+    equal_width_bins(p, y01, n_bins)
+}
+
+/// Expected Calibration Error (equal-width bins):
+/// `Σ_b (n_b/N)·|mean_p(b) − freq_y(b)|` over **non-empty** bins.
+///
+/// This is the numeric P6 gate for P(Fill) calibration (target < 0.05):
+/// a perfectly calibrated model scores 0.0, a systematically biased one
+/// scores its average absolute bias. Shares its binning with
+/// [`reliability_bins`] via [`equal_width_bins`].
+///
+/// # Panics
+/// Same contract as [`reliability_bins`] (input validation plus
+/// `n_bins ∈ 1..=10_000`).
+#[must_use]
+pub fn ece(p: &[f64], y01: &[u8], n_bins: usize) -> f64 {
+    let bins = equal_width_bins(p, y01, n_bins);
+    let n_total = p.len() as f64;
+    bins.iter()
+        .filter(|b| b.count > 0)
+        .map(|b| (b.count as f64 / n_total) * (b.mean_p - b.freq_y).abs())
+        .sum()
+}
+
+/// Rank-based ROC AUC via the Mann–Whitney U statistic:
+///
+/// ```text
+/// AUC = (Σ mid-ranks(pᵢ : yᵢ=1) − n_pos·(n_pos+1)/2) / (n_pos·n_neg)
+/// ```
+///
+/// which equals the trapezoidal area under the empirical ROC curve.
+/// **Tie handling (pinned)**: probabilities tied *across classes* are
+/// assigned their average (mid-)rank — i.e. each cross-class tie
+/// contributes 0.5 — so heavy tie blocks yield a defined, stable value
+/// (all predictions identical ⇒ AUC exactly 0.5). Within-class ties are
+/// irrelevant to the statistic.
+///
+/// The sanity metric against class-imbalance blindness: a constant
+/// base-rate predictor gets a respectable Brier score but AUC exactly
+/// 0.5 (no ranking signal), which matters when fills ≪ cancels.
+///
+/// # Panics
+/// Panics under the [`validate_prob_labels`] contract, when either
+/// class is absent (AUC undefined with `n_pos = 0` or `n_neg = 0`), or
+/// when the slices are empty.
+#[must_use]
+pub fn roc_auc(p: &[f64], y01: &[u8]) -> f64 {
+    validate_prob_labels(p, y01);
+    let n_pos = y01.iter().filter(|&&y| y == 1).count();
+    let n_neg = y01.len() - n_pos;
+    assert!(
+        n_pos > 0 && n_neg > 0,
+        "AUC undefined: need both classes (n_pos = {n_pos}, n_neg = {n_neg})"
+    );
+    // Sorted order by p (total_cmp — deterministic, NaN already rejected).
+    let mut idx: Vec<usize> = (0..p.len()).collect();
+    idx.sort_by(|&i, &j| p[i].total_cmp(&p[j]));
+    // Mid-ranks: a run of equal values occupying sorted positions
+    // [s, e) (0-based) gets the average of the 1-based ranks s+1..=e,
+    // i.e. (s + e + 1) / 2.
+    let mut ranks = vec![0.0f64; p.len()];
+    let mut start = 0usize;
+    while start < idx.len() {
+        let mut end = start + 1;
+        while end < idx.len() && p[idx[end]] == p[idx[start]] {
+            end += 1;
+        }
+        let mid_rank = (start + end + 1) as f64 / 2.0;
+        for &i in &idx[start..end] {
+            ranks[i] = mid_rank;
+        }
+        start = end;
+    }
+    let rank_sum_pos: f64 = (0..y01.len())
+        .filter(|&i| y01[i] == 1)
+        .map(|i| ranks[i])
+        .sum();
+    let u = rank_sum_pos - n_pos as f64 * (n_pos as f64 + 1.0) / 2.0;
+    u / (n_pos * n_neg) as f64
+}
+
+/// Precision and recall of the positive class at a decision threshold:
+/// predicted positive iff `pᵢ ≥ threshold` (the ≥ is pinned — a
+/// threshold equal to a score includes that score).
+///
+/// Degenerate conventions (both pinned, mirroring the usual
+/// `zero_division = 0` treatment):
+/// * no predicted positives (`pᵢ < threshold` for all i) → precision 0.0;
+/// * no actual positives (all `yᵢ = 0`) → recall 0.0.
+///
+/// Returns `(precision, recall)`.
+///
+/// # Panics
+/// Panics under the [`validate_prob_labels`] contract, or when
+/// `threshold` is outside `[0, 1]`.
+#[must_use]
+pub fn precision_recall_at(p: &[f64], y01: &[u8], threshold: f64) -> (f64, f64) {
+    validate_prob_labels(p, y01);
+    assert!(
+        (0.0..=1.0).contains(&threshold),
+        "threshold {threshold} outside [0, 1]"
+    );
+    let mut true_pos = 0usize;
+    let mut predicted_pos = 0usize;
+    let mut actual_pos = 0usize;
+    for (i, &v) in p.iter().enumerate() {
+        if v >= threshold {
+            predicted_pos += 1;
+            if y01[i] == 1 {
+                true_pos += 1;
+            }
+        }
+    }
+    for &y in y01 {
+        actual_pos += y as usize;
+    }
+    let precision = if predicted_pos == 0 {
+        0.0
+    } else {
+        true_pos as f64 / predicted_pos as f64
+    };
+    let recall = if actual_pos == 0 {
+        0.0
+    } else {
+        true_pos as f64 / actual_pos as f64
+    };
+    (precision, recall)
+}
+
+/// Shared equal-width binning core of [`reliability_bins`] and [`ece`] —
+/// the single place where the bin index formula lives, so the diagram
+/// and the gate number can never disagree.
+///
+/// Bin index of `p`: `min(floor(p · n_bins), n_bins − 1)` (the clamp
+/// routes `p = 1.0` into the last bin; floor of an in-range product
+/// cannot exceed `n_bins`). Accumulation is in input order —
+/// deterministic, no reordering anywhere.
+fn equal_width_bins(p: &[f64], y01: &[u8], n_bins: usize) -> Vec<ReliabilityBin> {
+    validate_prob_labels(p, y01);
+    assert!(
+        (1..=10_000).contains(&n_bins),
+        "n_bins must be in 1..=10_000, got {n_bins}"
+    );
+    let mut sum_p = vec![0.0; n_bins];
+    let mut positives = vec![0usize; n_bins];
+    let mut counts = vec![0usize; n_bins];
+    for (i, &v) in p.iter().enumerate() {
+        let b = ((v * n_bins as f64) as usize).min(n_bins - 1);
+        sum_p[b] += v;
+        positives[b] += y01[i] as usize;
+        counts[b] += 1;
+    }
+    (0..n_bins)
+        .map(|b| {
+            if counts[b] == 0 {
+                ReliabilityBin {
+                    mean_p: 0.0,
+                    freq_y: 0.0,
+                    count: 0,
+                }
+            } else {
+                let c = counts[b] as f64;
+                ReliabilityBin {
+                    mean_p: sum_p[b] / c,
+                    freq_y: positives[b] as f64 / c,
+                    count: counts[b],
+                }
+            }
+        })
+        .collect()
 }
 
 /// xorshift64\* PRNG — seeded, integer-only, portable, deterministic

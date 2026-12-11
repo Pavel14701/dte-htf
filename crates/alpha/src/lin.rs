@@ -23,6 +23,44 @@
 //! `λ = 0`), the pivot is substituted with `±PIVOT_EPS`: the solve stays
 //! total, deterministic and effectively zeroes that direction (a
 //! Tikhonov-style fallback), instead of panicking or returning NaN.
+//!
+//! **Model families:** [`ModelKind`] spans Ridge (closed form), ElasticNet
+//! (coordinate descent), Huber (IRLS robust regression,
+//! [`RidgeModel::fit_huber`]) and Logistic (L2-regularized Newton–Raphson
+//! on binary targets, [`RidgeModel::fit_logistic`]). [`RidgeModel::predict`]
+//! returns a **linear score for every kind** — for Logistic that score is
+//! the log-odds and the probability is `sigmoid(score)` applied at the
+//! call site, so the fraction-of-mid consumers are untouched. [`sigmoid`]
+//! itself never calls `exp`/`ln`/`pow` (plan invariant II.2.4): it is a
+//! hard-clamped `[3/3]` Padé rational surrogate gated by accuracy and
+//! monotonicity tests in `tests/models.rs` (reference values via
+//! `f64::exp` exist in tests only).
+
+/// **Contract constant** — floor for the Huber threshold δ. On degenerate
+/// data (e.g. constant `y`) every residual is zero, the MAD-based scale is
+/// 0 and δ would collapse to 0, making the robust weights `δ/|r_i|` turn
+/// `0/0` (NaN) or diverge; the floor keeps every IRLS sweep total and
+/// deterministic (proved by `huber_degenerate_zero_residuals_delta_floor`).
+pub const HUBER_DELTA_FLOOR: f64 = 1e-4;
+/// Consistency factor `1/Φ⁻¹(0.75)`: `1.4826 × MAD ≈ σ` for Gaussian
+/// residuals, making the derived Huber threshold scale-equivariant.
+const HUBER_MAD_TO_SIGMA: f64 = 1.4826;
+
+/// `sigmoid` hard-clamp half-width: outside `|x| ≤ 8` the true logistic
+/// is within 3.4e-4 of the clamp value, so the rational core is replaced
+/// by the exact limit (no `exp` anywhere — plan invariant II.2.4).
+const SIGMOID_CLAMP: f64 = 8.0;
+/// Padé core numerator/denominator coefficients ([`sigmoid`] docs give the
+/// derivation); `Q(t) ≥ 1 > 0` on the whole clamped domain `t = x² ∈
+/// [0, 64]`.
+const SIGMOID_P0: f64 = 0.25;
+const SIGMOID_P1: f64 = 5.0 / 624.0;
+const SIGMOID_P2: f64 = 1.0 / 22880.0;
+const SIGMOID_P3: f64 = 1.0 / 34594560.0;
+const SIGMOID_Q0: f64 = 1.0;
+const SIGMOID_Q1: f64 = 3.0 / 26.0;
+const SIGMOID_Q2: f64 = 5.0 / 3432.0;
+const SIGMOID_Q3: f64 = 1.0 / 308880.0;
 
 /// Design ceiling on model features (contract §2.2: p ≤ 16).
 pub const MAX_MODEL_FEATURES: usize = 16;
@@ -33,13 +71,41 @@ const PIVOT_EPS: f64 = 1e-12;
 const STD_EPS: f64 = 1e-12;
 
 /// Model family stored in [`RidgeModel::kind`] (serialization discriminator).
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+///
+/// For EVERY variant [`RidgeModel::predict`] returns a **linear score**
+/// (see [`RidgeModel`]); for [`ModelKind::Logistic`] that score is the
+/// log-odds and the probability is [`sigmoid`](crate::lin::sigmoid(score))
+/// applied at the call site.
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum ModelKind {
     /// Closed-form Ridge (Gaussian elimination on normal equations).
     Ridge,
     /// ElasticNet coordinate descent.
     ElasticNet,
+    /// Huber IRLS robust regression. Carries the fitted Huber threshold δ
+    /// (residual scale at which the quadratic loss switches to linear);
+    /// it round-trips through the model's `"delta"` JSON key but does not
+    /// affect `predict`.
+    Huber {
+        /// Fitted threshold: caller-supplied or
+        /// `max(1.4826·MAD, [`HUBER_DELTA_FLOOR`])` — finite by
+        /// construction (see `fit_huber`).
+        delta: f64,
+    },
+    /// L2-regularized logistic regression (Newton–Raphson on binary
+    /// targets). `predict` returns the **log-odds linear score**, NOT a
+    /// probability — probability = `sigmoid(score)`, applied by the
+    /// caller (fraction-of-mid consumers are untouched).
+    Logistic,
 }
+
+// `Eq` is implemented manually rather than derived because the `Huber`
+// variant carries an `f64`. Sound by the construction invariant above:
+// every reachable `delta` is finite — `fit_huber` floors it at
+// `HUBER_DELTA_FLOOR` and `from_json` refuses non-finite floats
+// (`ModelError::NonFinite`) — so the reflexivity guarantee `Eq` adds over
+// `PartialEq` always holds for reachable values.
+impl Eq for ModelKind {}
 
 impl ModelKind {
     /// Wire token in the serialized model.
@@ -48,15 +114,23 @@ impl ModelKind {
         match self {
             ModelKind::Ridge => "ridge",
             ModelKind::ElasticNet => "elastic_net",
+            ModelKind::Huber { .. } => "huber",
+            ModelKind::Logistic => "logistic",
         }
     }
 
-    /// From the wire token; `None` on unknown.
+    /// From the wire token; `None` on unknown. The `"huber"` token alone
+    /// cannot carry the fitted δ, so the placeholder
+    /// `Huber { delta: 0.0 }` is returned for kind identification only —
+    /// [`RidgeModel::from_json`] re-hydrates the real δ from the model's
+    /// `"delta"` key.
     #[must_use]
     pub fn from_token(s: &str) -> Option<ModelKind> {
         match s {
             "ridge" => Some(ModelKind::Ridge),
             "elastic_net" => Some(ModelKind::ElasticNet),
+            "huber" => Some(ModelKind::Huber { delta: 0.0 }),
+            "logistic" => Some(ModelKind::Logistic),
             _ => None,
         }
     }
@@ -90,6 +164,12 @@ impl std::error::Error for ModelError {}
 ///
 /// Prediction is `intercept + Σ w_j · (x_j − mean_j) / std_j` — the exact
 /// transformation training used, so inference cannot drift from research.
+///
+/// **`predict` is a LINEAR SCORE for every [`ModelKind`].** For
+/// [`ModelKind::Logistic`] the score is the log-odds: probability =
+/// `sigmoid(score)` (see [`sigmoid`]) applied at the call site. Nothing
+/// downstream of this crate changes — the fraction-of-mid consumers
+/// treat the output the same way for all kinds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RidgeModel {
     /// Standardized-space weights (one per feature).
@@ -168,6 +248,222 @@ impl RidgeModel {
         }
     }
 
+    /// Fit a Huber M-estimator by iteratively reweighted least squares
+    /// (IRLS) on standardized columns: observations with
+    /// `|residual| > δ` have their influence linearly capped (`δ/|r|`),
+    /// so heavy outliers drag the fit far less than under quadratic loss
+    /// (Ridge). `predict` is the ordinary linear score; the fitted δ is
+    /// carried in [`ModelKind::Huber`] and round-trips through JSON.
+    ///
+    /// * `delta = None` (recommended) derives δ from the data:
+    ///   `max(1.4826·MAD(residuals of the initial Ridge fit),
+    ///   [`HUBER_DELTA_FLOOR`])`. The `1e-4` floor is a **contract
+    ///   constant**: on all-zero-residual degenerate data (constant `y`,
+    ///   i.e. a perfect initial fit) the MAD is 0 and δ would collapse to
+    ///   0, making the robust weights `δ/|r_i|` divide `0/0` (NaN) or
+    ///   diverge — the floor keeps every IRLS sweep total and
+    ///   deterministic. A caller-supplied `delta` is floored identically
+    ///   (non-finite input falls back to the floor).
+    /// * Each sweep: residuals → sample weights `w_i = 1` if `|r_i| ≤ δ`
+    ///   else `δ/|r_i|` → robust location update (intercept := weighted
+    ///   mean of `y`; a plain `mean(y)` intercept cannot absorb the
+    ///   outlier shift and would poison the sweep — see
+    ///   `huber_robust_to_outliers_vs_ridge`) → weighted Ridge solve
+    ///   (every standardized row AND `y` entry scaled by `√w_i`, then the
+    ///   exact closed-form machinery) → early exit when
+    ///   `‖w_new − w_old‖₂ < tol`, hard capped at `max_iter` sweeps
+    ///   (design default: 25).
+    /// * At all-unit weights the location update is exactly `mean(y)` and
+    ///   the solve is bit-identical to [`RidgeModel::fit_ridge`] — so on
+    ///   noiseless data (every residual ≤ δ) Huber IS Ridge, bit-for-bit.
+    /// * Deterministic and single-threaded — the same inputs produce
+    ///   bit-identical weights; the final `predict` path stays alloc-free.
+    ///
+    /// Panics under the same contract as [`RidgeModel::fit_ridge`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn fit_huber(
+        x: &[f64],
+        y: &[f64],
+        n: usize,
+        p: usize,
+        lambda: f64,
+        delta: Option<f64>,
+        max_iter: usize,
+        tol: f64,
+    ) -> RidgeModel {
+        assert_fit_shape(x, y, n, p);
+        let lambda = lambda.max(0.0);
+        let (xs, col_mean, col_std) = standardize_columns(x, n, p);
+        let y_mean = y.iter().sum::<f64>() / n as f64;
+
+        // Initial (unweighted) Ridge fit: intercept = mean(y).
+        let ones = vec![1.0; n];
+        let ys0: Vec<f64> = y.iter().map(|&v| v - y_mean).collect();
+        let mut weights = weighted_ridge(&xs, &ys0, n, p, lambda, &ones);
+        let mut intercept = y_mean;
+
+        // δ: caller-supplied (floored) or derived from the initial Ridge
+        // residuals via the MAD consistency constant.
+        let delta = match delta {
+            Some(d) if d.is_finite() => d.max(HUBER_DELTA_FLOOR),
+            Some(_) => HUBER_DELTA_FLOOR, // NaN/±inf: documented fallback
+            None => {
+                let mut r: Vec<f64> = (0..n)
+                    .map(|i| y[i] - intercept - dot_row(&xs, &weights, i, p))
+                    .collect();
+                let med = median(r.clone());
+                for v in r.iter_mut() {
+                    *v = (*v - med).abs();
+                }
+                (HUBER_MAD_TO_SIGMA * median(r)).max(HUBER_DELTA_FLOOR)
+            }
+        };
+
+        // IRLS sweeps (hard cap `max_iter`, early exit on ‖Δw‖₂ < tol).
+        for _ in 0..max_iter {
+            let mut sw = vec![1.0; n];
+            for i in 0..n {
+                let r = (y[i] - intercept - dot_row(&xs, &weights, i, p)).abs();
+                if r > delta {
+                    // δ ≥ HUBER_DELTA_FLOOR > 0 and r > δ ⇒ r > 0: no 0/0.
+                    sw[i] = delta / r;
+                }
+            }
+            // Robust location update: the intercept is the weighted mean
+            // of y (Σ sw > 0 always — every sw is strictly positive).
+            let mut wsum = 0.0;
+            let mut bsum = 0.0;
+            for i in 0..n {
+                wsum += sw[i];
+                bsum += sw[i] * y[i];
+            }
+            let b_new = bsum / wsum;
+            let yc: Vec<f64> = (0..n).map(|i| y[i] - b_new).collect();
+            let w_new = weighted_ridge(&xs, &yc, n, p, lambda, &sw);
+            let shift = w_new
+                .iter()
+                .zip(weights.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f64>()
+                .sqrt();
+            weights = w_new;
+            intercept = b_new;
+            if shift < tol {
+                break;
+            }
+        }
+
+        RidgeModel {
+            weights,
+            intercept,
+            col_mean,
+            col_std,
+            kind: ModelKind::Huber { delta },
+        }
+    }
+
+    /// Fit L2-regularized logistic regression by Newton–Raphson on binary
+    /// targets `y01 ∈ {0, 1}` (f64 values; anything else panics —
+    /// documented contract).
+    ///
+    /// **`predict` for [`ModelKind::Logistic`] returns the LINEAR SCORE
+    /// (log-odds), NOT a probability.** Probability = `sigmoid(score)`
+    /// (see [`sigmoid`]) applied at the call site — the fraction-of-mid
+    /// consumers of [`RidgeModel::predict`] are untouched by construction.
+    ///
+    /// * Design: parameters `[w_0..w_{p−1}, b]` in the standardized space,
+    ///   started at zero. Per sweep, gradient
+    ///   `g_j = Σᵢ(μᵢ − yᵢ)·x̃ᵢⱼ + λ·w_j`, `g_b = Σᵢ(μᵢ − yᵢ)` (the
+    ///   intercept is NOT regularized) and Hessian `H = X̃ᵀWX̃ +
+    ///   diag(λ,…,λ, 0)` with `W = diag(μᵢ(1−μᵢ))` — **λ stays in the
+    ///   Hessian**: it is the stabilizer that keeps the Newton system
+    ///   positive definite, not just a gradient term.
+    /// * Early stop on `‖g‖₂ < tol` (gradient tolerance, independent of
+    ///   the iteration budget; design default `max_iter = 50`).
+    /// * **Rollback guard:** after EVERY Newton update all weights and the
+    ///   intercept are checked for NaN/±inf; on detection the update is
+    ///   DISCARDED, the solver keeps the previous valid iterate and stops.
+    ///   (Saturated or collinear designs can drive `μᵢ(1−μᵢ) → 0`, voiding
+    ///   Hessian rows/directions; the guard is what guarantees the model
+    ///   never carries a non-finite parameter.)
+    /// * Deterministic and single-threaded; no randomness anywhere.
+    ///
+    /// Panics under the same contract as [`RidgeModel::fit_ridge`], plus
+    /// on non-binary `y01` values.
+    #[must_use]
+    pub fn fit_logistic(
+        x: &[f64],
+        y01: &[f64],
+        n: usize,
+        p: usize,
+        lambda: f64,
+        max_iter: usize,
+        tol: f64,
+    ) -> RidgeModel {
+        assert_fit_shape(x, y01, n, p);
+        for (i, &v) in y01.iter().enumerate() {
+            assert!(
+                v == 0.0 || v == 1.0,
+                "y01[{i}] = {v} is not binary (0.0/1.0)"
+            );
+        }
+        let lambda = lambda.max(0.0);
+        let (xs, col_mean, col_std) = standardize_columns(x, n, p);
+
+        // Parameters: p standardized-space weights + intercept (the
+        // intercept column is the implicit constant 1 and is unregularized).
+        let m = p + 1;
+        let mut theta = vec![0.0; m];
+        for _ in 0..max_iter {
+            let mut g = vec![0.0; m];
+            let mut h = vec![0.0; m * m];
+            for i in 0..n {
+                let score = dot_row(&xs, &theta, i, p) + theta[p];
+                let mu = sigmoid(score);
+                let var = mu * (1.0 - mu);
+                let resid = mu - y01[i];
+                for j in 0..m {
+                    let xij = if j < p { xs[i * p + j] } else { 1.0 };
+                    g[j] += resid * xij;
+                    for k in 0..m {
+                        let xik = if k < p { xs[i * p + k] } else { 1.0 };
+                        h[j * m + k] += var * xij * xik;
+                    }
+                }
+            }
+            for j in 0..p {
+                g[j] += lambda * theta[j]; // gradient L2 term (features only)
+                h[j * m + j] += lambda; // Hessian L2 term — THE stabilizer
+            }
+            // Early stop on the gradient norm (before stepping again).
+            if g.iter().map(|v| v * v).sum::<f64>().sqrt() < tol {
+                break;
+            }
+            // Newton step: solve H·Δ = −g.
+            let mut rhs: Vec<f64> = g.iter().map(|v| -v).collect();
+            let step = solve_dense(&mut h, &mut rhs, m);
+            let candidate: Vec<f64> = theta.iter().zip(step.iter()).map(|(t, s)| t + s).collect();
+            // KNOWN TRAP: saturated/collinear designs can make the Newton
+            // update non-finite — roll back to the previous valid iterate
+            // and stop (never return NaN/inf parameters).
+            if candidate.iter().all(|v| v.is_finite()) {
+                theta = candidate;
+            } else {
+                break;
+            }
+        }
+        let mut weights = theta;
+        let intercept = weights.pop().unwrap_or(0.0); // len p+1 by construction
+        RidgeModel {
+            weights,
+            intercept,
+            col_mean,
+            col_std,
+            kind: ModelKind::Logistic,
+        }
+    }
+
     /// Predict one row using the STORED standardization (§2.2: the same
     /// code path training used — skew impossible by construction).
     ///
@@ -191,11 +487,18 @@ impl RidgeModel {
     /// crate and parsed only by [`RidgeModel::from_json`] (serde is not a
     /// dependency by design; the format is pinned by round-trip tests).
     /// Floats use Rust's shortest round-trip `Display`; non-finite values
-    /// are refused ([`ModelError::NonFinite`]).
+    /// are refused ([`ModelError::NonFinite`]). The `"delta"` field is
+    /// emitted strictly for [`ModelKind::Huber`] (wire counterpart of the
+    /// kind-specific validation in [`RidgeModel::from_json`]).
     pub fn to_json(&self) -> Result<String, ModelError> {
+        let delta_field = match self.kind {
+            ModelKind::Huber { delta } => format!("\"delta\":{},", fmt_f64(delta)?),
+            _ => String::new(),
+        };
         Ok(format!(
-            "{{\"kind\":\"{}\",\"p\":{},\"intercept\":{},\"col_mean\":{},\"col_std\":{},\"weights\":{}}}",
+            "{{\"kind\":\"{}\",{}\"p\":{},\"intercept\":{},\"col_mean\":{},\"col_std\":{},\"weights\":{}}}",
             self.kind.as_str(),
+            delta_field,
             self.weights.len(),
             fmt_f64(self.intercept)?,
             fmt_f64_slice(&self.col_mean)?,
@@ -206,11 +509,14 @@ impl RidgeModel {
 
     /// Parse a model written by [`RidgeModel::to_json`]. Refuses anything
     /// the writer could not have produced (shape mismatches, unknown kind,
-    /// non-finite floats, trailing garbage).
+    /// non-finite floats, trailing garbage). Kind-specific field
+    /// validation: the `"delta"` key is REQUIRED for `kind=huber` and
+    /// rejected on every other kind, independent of key order.
     pub fn from_json(s: &str) -> Result<RidgeModel, ModelError> {
         let mut p = JsonParser::new(s);
         p.expect_byte(b'{')?;
-        let mut kind = None;
+        let mut kind_token: Option<String> = None;
+        let mut delta: Option<f64> = None;
         let mut p_declared: Option<usize> = None;
         let mut intercept = None;
         let mut col_mean: Option<Vec<f64>> = None;
@@ -220,13 +526,8 @@ impl RidgeModel {
             let key = p.parse_string()?;
             p.expect_byte(b':')?;
             match key.as_str() {
-                "kind" => {
-                    let k = p.parse_string()?;
-                    kind = Some(
-                        ModelKind::from_token(&k)
-                            .ok_or(ModelError::BadFormat("unknown kind token"))?,
-                    );
-                }
+                "kind" => kind_token = Some(p.parse_string()?),
+                "delta" => delta = Some(p.parse_f64()?),
                 "p" => {
                     let v = p.parse_f64()?;
                     if v.fract() != 0.0 || v < 1.0 || v > MAX_MODEL_FEATURES as f64 {
@@ -256,8 +557,26 @@ impl RidgeModel {
         let col_mean = col_mean.ok_or(ModelError::BadFormat("missing col_mean"))?;
         let col_std = col_std.ok_or(ModelError::BadFormat("missing col_std"))?;
         let intercept = intercept.ok_or(ModelError::BadFormat("missing intercept"))?;
-        let kind = kind.ok_or(ModelError::BadFormat("missing kind"))?;
+        let kind_token = kind_token.ok_or(ModelError::BadFormat("missing kind"))?;
         let p_declared = p_declared.ok_or(ModelError::BadFormat("missing p"))?;
+        // Kind assembly with kind-specific field presence validation (the
+        // `"delta"` key belongs to huber ONLY — checked for every order of
+        // the JSON keys).
+        let kind = match kind_token.as_str() {
+            "huber" => {
+                let d = delta.ok_or(ModelError::BadFormat("huber model missing \"delta\""))?;
+                ModelKind::Huber { delta: d }
+            }
+            _ if delta.is_some() => {
+                return Err(ModelError::BadFormat(
+                    "\"delta\" is only valid for kind=huber",
+                ))
+            }
+            "ridge" => ModelKind::Ridge,
+            "elastic_net" => ModelKind::ElasticNet,
+            "logistic" => ModelKind::Logistic,
+            _ => return Err(ModelError::BadFormat("unknown kind token")),
+        };
         if weights.len() != col_mean.len() || weights.len() != col_std.len() {
             return Err(ModelError::ShapeMismatch);
         }
@@ -408,6 +727,19 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+/// Shared shape contract (documented panics): `x` row-major n×p, `y`
+/// length n, `1 ≤ p ≤ [`MAX_MODEL_FEATURES`]`, `n ≥ 1`.
+fn assert_fit_shape(x: &[f64], y: &[f64], n: usize, p: usize) {
+    assert_eq!(x.len(), n * p, "x must be row-major n×p");
+    assert_eq!(y.len(), n, "y length must equal n");
+    assert!(p >= 1, "at least one feature required");
+    assert!(
+        p <= MAX_MODEL_FEATURES,
+        "p exceeds the design ceiling (MAX_MODEL_FEATURES)"
+    );
+    assert!(n >= 1, "at least one observation required");
+}
+
 /// Shared fitting path: validate shapes, standardize, delegate the solver;
 /// returns (weights, col_mean, col_std, mean(y)).
 fn fit_common(
@@ -417,14 +749,7 @@ fn fit_common(
     p: usize,
     solve: impl FnOnce(&[f64], &[f64]) -> Vec<f64>,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>, f64) {
-    assert_eq!(x.len(), n * p, "x must be row-major n×p");
-    assert_eq!(y.len(), n, "y length must equal n");
-    assert!(p >= 1, "at least one feature required");
-    assert!(
-        p <= MAX_MODEL_FEATURES,
-        "p exceeds the design ceiling (MAX_MODEL_FEATURES)"
-    );
-    assert!(n >= 1, "at least one observation required");
+    assert_fit_shape(x, y, n, p);
     let (xs, col_mean, col_std) = standardize_columns(x, n, p);
     let y_mean = y.iter().sum::<f64>() / n as f64;
     let ys: Vec<f64> = y.iter().map(|&v| v - y_mean).collect();
@@ -619,6 +944,89 @@ fn soft_threshold(rho: f64, t: f64) -> f64 {
         rho + t
     } else {
         0.0
+    }
+}
+
+/// Logistic function `σ(x) = 1/(1 + e^(−x))` — **contains no
+/// `exp`/`ln`/`pow`** (plan invariant II.2.4): a Padé rational surrogate
+/// on `|x| ≤ SIGMOID_CLAMP = 8`, HARD-CLAMPED outside (`x > 8 → 1.0`,
+/// `x < −8 → 0.0`).
+///
+/// Construction: with `t = x²`, `σ(x) = 1/2 + x·P(t)/Q(t)` where `P/Q` is
+/// the exact `[3/3]` Padé approximant (in `t`) of the odd part
+/// `(σ(x) − 1/2)/x = tanh(x/2)/(2x)`:
+/// `P = 1/4 + (5/624)·t + (1/22880)·t² + (1/34594560)·t³`,
+/// `Q = 1 + (3/26)·t + (5/3432)·t² + (1/308880)·t³`.
+/// Lower orders ([2/2]) overshoot the 1e-6 band (max err 1.1e-5 at
+/// |x| = 4); [3/3] is the smallest passing order. Verified by tests in
+/// `tests/models.rs` (references via `f64::exp` live in TESTS ONLY):
+/// * `|σ_pade − σ_true| ≤ 1e-6` on `|x| ≤ 4` (measured max ≈ 5.6e-9,
+///   at |x| = 4) and `≤ 1e-4` on `4 < |x| ≤ 8` (measured max ≈ 7.5e-6);
+/// * non-decreasing on a dense 1e-3-step grid over `[−8, 8]` — `Q ≥ 1 >
+///   0` on the whole clamped domain `t ∈ [0, 64]`, so the rational core
+///   cannot wiggle;
+/// * `σ(0) = 0.5` exactly and `σ(−x) = 1 − σ(x)` by construction (the
+///   correction term is odd).
+///
+/// NaN input propagates (both clamps are false; the core keeps NaN).
+#[must_use]
+pub fn sigmoid(x: f64) -> f64 {
+    if x > SIGMOID_CLAMP {
+        return 1.0;
+    }
+    if x < -SIGMOID_CLAMP {
+        return 0.0;
+    }
+    let t = x * x;
+    let num = SIGMOID_P0 + t * (SIGMOID_P1 + t * (SIGMOID_P2 + t * SIGMOID_P3));
+    let den = SIGMOID_Q0 + t * (SIGMOID_Q1 + t * (SIGMOID_Q2 + t * SIGMOID_Q3));
+    0.5 + x * num / den
+}
+
+/// Row `i` of `xs` (row-major n×p) dotted with `w` (p ≤ 16).
+fn dot_row(xs: &[f64], w: &[f64], i: usize, p: usize) -> f64 {
+    let mut s = 0.0;
+    for j in 0..p {
+        s += xs[i * p + j] * w[j];
+    }
+    s
+}
+
+/// Closed-form Ridge on (optionally row-weighted) standardized data:
+/// every standardized row AND `y` entry is scaled by `√sw[i]`, then the
+/// `gram`/`xty`/`solve_dense` machinery runs exactly as in
+/// [`RidgeModel::fit_ridge`]. `sw.len() == n`; an all-1.0 slice reproduces
+/// the unweighted solve bit-for-bit (√1 = 1 is exact).
+fn weighted_ridge(xs: &[f64], ys: &[f64], n: usize, p: usize, lambda: f64, sw: &[f64]) -> Vec<f64> {
+    let mut xw = vec![0.0; n * p];
+    let mut yw = vec![0.0; n];
+    for i in 0..n {
+        let s = sw[i].sqrt();
+        for j in 0..p {
+            xw[i * p + j] = xs[i * p + j] * s;
+        }
+        yw[i] = ys[i] * s;
+    }
+    let mut a = vec![0.0; p * p];
+    gram(&xw, n, p, &mut a);
+    for j in 0..p {
+        a[j * p + j] += lambda.max(0.0);
+    }
+    let mut b = vec![0.0; p];
+    xty(&xw, &yw, n, p, &mut b);
+    solve_dense(&mut a, &mut b, p)
+}
+
+/// Median of a sample (consumed): average of the two central order
+/// statistics for even length. `total_cmp` keeps the sort total and
+/// platform-independent (determinism contract).
+fn median(mut v: Vec<f64>) -> f64 {
+    v.sort_by(f64::total_cmp);
+    let m = v.len() / 2;
+    if v.len() % 2 == 1 {
+        v[m]
+    } else {
+        (v[m - 1] + v[m]) / 2.0
     }
 }
 

@@ -8,7 +8,12 @@
 //!   ([`features::label_rows`]) with purge semantics;
 //! * [`lin`] — dense linear algebra on `Vec<f64>`: closed-form Ridge
 //!   (standardized columns, Gaussian elimination with partial pivoting),
-//!   ElasticNet coordinate descent, and a self-contained
+//!   ElasticNet coordinate descent, Huber IRLS robust regression
+//!   ([`lin::RidgeModel::fit_huber`], δ carried in
+//!   [`lin::ModelKind::Huber`]), L2 logistic regression
+//!   ([`lin::RidgeModel::fit_logistic`] — `predict` stays the log-odds
+//!   LINEAR SCORE; probability = [`lin::sigmoid`](lin::sigmoid(score)) at
+//!   the call site, exp-free Padé surrogate), and a self-contained
 //!   serializer/deserializer for [`lin::RidgeModel`] (no external deps —
 //!   train-serve skew impossible: predict re-uses the *stored*
 //!   standardization);
@@ -49,7 +54,10 @@ pub use extract_archive::{
 pub use features::{
     label_rows, FeatureConfig, FeatureExtractor, FeatureRow, LabeledRow, FEATURE_NAMES, N_FEATURES,
 };
-pub use lin::{elastic_net, ridge_solve, ModelError, ModelKind, RidgeModel, MAX_MODEL_FEATURES};
+pub use lin::{
+    elastic_net, ridge_solve, sigmoid, ModelError, ModelKind, RidgeModel, HUBER_DELTA_FLOOR,
+    MAX_MODEL_FEATURES,
+};
 pub use validation::{
     block_bootstrap_pvalue, dsr, dsr_with_moments, logit_sr, norm_cdf, norm_ppf, pbo_cscv,
     pbo_cscv_diag, pearson_ic, purged_walk_forward, PboDiag, WfConfig, WfFold,
