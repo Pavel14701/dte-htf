@@ -11,7 +11,9 @@
 //!   ElasticNet coordinate descent, Huber IRLS robust regression
 //!   ([`lin::RidgeModel::fit_huber`], δ carried in
 //!   [`lin::ModelKind::Huber`]), L2 logistic regression
-//!   ([`lin::RidgeModel::fit_logistic`] — `predict` stays the log-odds
+//!   ([`lin::RidgeModel::fit_logistic`] plus the sample-weighted variant
+//!   [`lin::RidgeModel::fit_logistic_weighted`] for balanced class
+//!   weighting — `predict` stays the log-odds
 //!   LINEAR SCORE; probability = [`lin::sigmoid`](lin::sigmoid(score)) at
 //!   the call site, exp-free Padé surrogate), and a self-contained
 //!   serializer/deserializer for [`lin::RidgeModel`] (no external deps —

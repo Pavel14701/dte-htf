@@ -28,16 +28,67 @@
 
 use dte_alpha::extract_archive::extract_archive;
 use dte_alpha::features::{label_rows, FeatureConfig, FeatureExtractor, FeatureRow};
+use dte_alpha::lin::sigmoid;
 use dte_alpha::lin::RidgeModel;
 use dte_alpha::validation::{block_bootstrap_pvalue, pbo_cscv, purged_walk_forward, WfConfig};
+use dte_alpha::validation::{
+    brier_score, ece, log_loss, precision_recall_at, reliability_bins, roc_auc, ReliabilityBin,
+};
 use dte_backtester::{Action, SimConfig, SimEvent, Strategy};
 use dte_core::book::Side;
 use dte_core::events::SnapshotKind;
+use dte_pricing::p_fill;
 use dte_recfmt::WireEvent;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 const QTY_PER_QUOTE_RAW: i64 = 5_000; // 0.005 coin (qty scale 1e-6)
 const POSITION_CAP_RAW: i64 = 20_000; // 0.02 coin
+
+// --- Stage D (P6): P(Fill) dataset + calibration gate constants ---
+
+/// Trailing window (ms) of the `queue_depletion_rate` feature:
+/// `(level qty now − level qty N ms ago) / elapsed ms` over the last
+/// 250 ms of book events (plan stage D spec).
+const P6_DEPLETION_WINDOW_MS: i64 = 250;
+/// Hard capacity cap on the retained touch-level history (fallback safety
+/// at extreme book-event rates; the "oldest available sample" lookup rule
+/// keeps the depletion feature total under truncation).
+const P6_LEVEL_HIST_CAP: usize = 1 << 16;
+/// P6 logistic L2 λ on the standardized scale. Must be > 0 here: the prod
+/// α2 dataset contains constant features (`distance_ticks` ≡ 0 at offset 0,
+/// `size_raw/1000` ≡ 5.0) whose standardized columns are exactly 0 — their
+/// Hessian rows vanish and only λ keeps those Newton directions positive
+/// definite (the weights then collapse to 0). 1e-2 is the smallest
+/// conventional order that stabilizes the degenerate directions while
+/// leaving the informative coefficients effectively unshrunk (the varying
+/// features' Hessian diagonal is ≈ n·E[x̃²] ≫ 1e-2; balanced weights keep
+/// Σwᵢ = N, so λ retains its unweighted scale meaning).
+const P6_LOGISTIC_LAMBDA: f64 = 1e-2;
+/// Design default iteration budget (§2.2 logistic contract).
+const P6_LOGISTIC_MAX_ITER: usize = 50;
+/// Gradient-norm early-stop tolerance (same convention as the Stage-G
+/// Huber fits: tight, deterministic convergence).
+const P6_LOGISTIC_TOL: f64 = 1e-9;
+/// Baseline decay constant k — `dte_pricing::PFillConfig::default()` (§P4
+/// contract default 0.5). The baseline column evaluates the authoritative
+/// production `p_fill(distance_ticks, k)`; the dev-dependency pins the
+/// exact production implementation (no reimplementation drift).
+const P6_BASELINE_K: f64 = 0.5;
+/// P6 gate threshold on ECE (equal-width 10 bins), plan stage D.
+const P6_ECE_GATE: f64 = 0.05;
+/// Platt recalibration share: the time-sorted train-side records are split
+/// 75/25 — the FIRST 75% (train-fit) fit the weighted logistic, the LAST
+/// 25% (train-calib) recalibrate the intercept only (unweighted labels).
+/// Fit < calib < test in time on every symbol.
+const P6_TRAIN_FIT_SHARE: (usize, usize) = (3, 4);
+/// 1-D Newton budget for the Platt intercept correction.
+const P6_NEWTON_MAX_ITER: usize = 50;
+/// Convergence rule: stop when `|Σᵢ(σ(zᵢ+c) − yᵢ)| < tol`.
+const P6_NEWTON_G_TOL: f64 = 1e-10;
+/// Guarded-step floor for the (non-negative) BCE Hessian `Σ σ(1−σ)` — see
+/// [`platt_intercept_newton`].
+const P6_NEWTON_H_GUARD: f64 = 1e-12;
 
 /// Per-symbol archive layout: (directory under `DTE_ARCHIVE_DIR`, tick in
 /// raw price units, price scale 1e-4). Ticks inferred from the archives
@@ -92,6 +143,107 @@ struct SignalQuoter {
     order_seq: u64,
     /// Telemetry for the gate harness: pipeline stage counters.
     pub tele: std::sync::Arc<Tele>,
+    // --- Stage D (P6) side-band placement tracking (never read by the
+    // decision path; identical actions to the pre-instrumentation quoter) ---
+    /// Log index by predicted order id (ids assigned per PlaceLimit in
+    /// action order; see `log_placement`).
+    place_idx: HashMap<u64, usize>,
+    /// Open-order ids seen at the PREVIOUS `on_event` call — the
+    /// "resting during this event's stream-apply step" snapshot used for
+    /// touch marking and disappearance detection (see `track_lifecycle`).
+    prev_resting: Vec<u64>,
+    /// Trailing book-touch level history for the depletion-rate feature
+    /// (one sample per book event; see `record_touch_snapshot`).
+    level_hist: VecDeque<TouchSample>,
+}
+
+/// Stage D (P6): one post-only placement logged at DECISION time (the
+/// moment `Action::PlaceLimit` is returned — before latency, queueing and
+/// materialization). The outcome flags (`was_touched` / `ever_resting` /
+/// `gone`) are updated in place by the side-band tracker while the order
+/// lives; the final 3-class taxonomy is resolved against
+/// `SimReport::fills` by order id after the run.
+#[derive(Clone, Debug)]
+pub struct PlaceLog {
+    /// Simulator order id predicted at decision time
+    /// (`ctx.next_order_id` + k for the k-th place of this call; ids are
+    /// consumed per PlaceLimit in action order and burned on rejects).
+    pub order_id: u64,
+    /// Decision time on the extractor row axis (sim-local ms — the same
+    /// axis the fold windows are matched on inside the sim).
+    pub ts_ms: i64,
+    /// Index of the OOS fold window whose model produced the signal
+    /// (per-symbol index; the OOS train/test split key).
+    pub fold_idx: usize,
+    /// Book side of the order.
+    pub side: Side,
+    /// Limit price (raw fixed units).
+    pub price_raw: i64,
+    /// Order size (raw fixed units).
+    pub qty_raw: i64,
+    /// `|our price − our-side touch| / tick` at decision time (§P4
+    /// queue-position proxy; ≡ 0 for the prod offset-0 config).
+    pub distance_ticks: f64,
+    /// Queue ahead at place time, RAW units: venue qty at our price level
+    /// (book binary search — the `sim.rs::level_qty` semantic) + our own
+    /// earlier resting orders at the same price (the exact
+    /// `materialize_place` rule evaluated at decision time).
+    pub q_ahead_proxy_raw: i64,
+    /// Order size as placed (raw; = [`QTY_PER_QUOTE_RAW`]).
+    pub size_raw: i64,
+    /// Extractor spread (fractional ticks) the decision used.
+    pub spread_ticks: f64,
+    /// Extractor trade rate the decision used.
+    pub trade_rate: f64,
+    /// Queue depletion rate of our price level, raw qty per ms, over the
+    /// trailing 250 ms window (see `depletion_rate`).
+    pub depletion_rate: f64,
+    /// ≥1 qualifying trade observed while the order rested (updated
+    /// in place during the run).
+    pub was_touched: bool,
+    /// The place materialized into a resting order (seen in
+    /// `open_orders` at least once).
+    pub ever_resting: bool,
+    /// The order left the resting set before the archive ended
+    /// (filled or cancelled — resolved by the fills join).
+    pub gone: bool,
+}
+
+impl PlaceLog {
+    /// P6 feature row (6 columns, plan stage D order):
+    /// `[distance_ticks, q_ahead_proxy_raw/1000, size_raw/1000,
+    /// spread_ticks, trade_rate, depletion_rate]`. Scaling: queue depth
+    /// and order size are raw/1000 (0.005-coin quote → 5.0; a 1M-raw
+    /// level → 1000.0) — documented scale, standardization makes the
+    /// absolute choice irrelevant to the fit.
+    #[must_use]
+    pub fn features(&self) -> [f64; 6] {
+        [
+            self.distance_ticks,
+            self.q_ahead_proxy_raw as f64 / 1000.0,
+            self.size_raw as f64 / 1000.0,
+            self.spread_ticks,
+            self.trade_rate,
+            self.depletion_rate,
+        ]
+    }
+}
+
+/// One book-event snapshot of the two touch levels (Stage D depletion
+/// feature). ONE entry per book event keeps the placement-time lookup a
+/// single linear scan over the trailing window with zero per-level
+/// bookkeeping (the touch prices move; per-level deques would leak keys).
+#[derive(Clone, Copy, Debug)]
+struct TouchSample {
+    /// Sim-local ms (monotone; the depletion window is axis-agnostic as
+    /// long as both ends use this axis).
+    ts_ms: i64,
+    /// Best bid (price, qty), zeros when the side is empty.
+    bid_px: i64,
+    bid_qty: i64,
+    /// Best ask (price, qty), zeros when the side is empty.
+    ask_px: i64,
+    ask_qty: i64,
 }
 
 #[derive(Default)]
@@ -101,6 +253,10 @@ pub struct Tele {
     pub book_events: std::sync::atomic::AtomicI64,
     pub actions: std::sync::atomic::AtomicI64,
     pub places: std::sync::atomic::AtomicI64,
+    /// Stage D (P6): place-time log of EVERY post-only placement, in
+    /// decision order. The simulator is single-threaded — the Mutex only
+    /// bridges the `&mut dyn Strategy` borrow into the post-run readout.
+    pub places_log: std::sync::Mutex<Vec<PlaceLog>>,
 }
 
 impl SignalQuoter {
@@ -113,6 +269,9 @@ impl SignalQuoter {
             last_row: None,
             order_seq: 0,
             tele: std::sync::Arc::new(Tele::default()),
+            place_idx: HashMap::new(),
+            prev_resting: Vec::new(),
+            level_hist: VecDeque::new(),
         }
     }
 
@@ -188,6 +347,11 @@ impl Strategy for SignalQuoter {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        // Stage D (P6) side-band: per-order lifecycle tracking for the
+        // outcome taxonomy — must see EVERY event type (trades mark
+        // touches; any event can remove an order). Pure side-band: the
+        // decision path below never reads this state.
+        self.track_lifecycle(ctx);
         if !matches!(ctx.event, SimEvent::Book { .. }) {
             return vec![]; // requote on book cadence only
         }
@@ -195,6 +359,12 @@ impl Strategy for SignalQuoter {
         if matches!(ctx.event, SimEvent::Book { .. }) {
             self.tele.book_events.fetch_add(1, O::Relaxed);
         }
+        // Stage D (P6): touch-level history sample — the venue book state
+        // changes only on book events (trades deplete OUR queues, not the
+        // venue book), so book-cadence sampling is exact. Recorded BEFORE
+        // the placement decision, so the decision-time level is part of
+        // its own history.
+        self.record_touch_snapshot(ctx);
         let (Some(row), Some(mid_x2)) = (self.last_row.as_ref(), ctx.book.mid_x2_raw()) else {
             return vec![];
         };
@@ -253,13 +423,22 @@ impl Strategy for SignalQuoter {
         // Passive offset from the touch (0 = join the touch, the prod
         // point). One tick per configured offset unit.
         let offset_raw = (self.cfg.quote_offset_ticks * self.fcfg.tick.raw() as f64) as i64;
+        // Stage D (P6): the simulator consumes one order id per
+        // PlaceLimit in action order (sim.rs `enqueue`); this call
+        // returns at most one bid then one ask place — the predicted ids
+        // key the outcome join against `SimReport::fills`.
+        let mut next_place_id = ctx.next_order_id;
         if want_bid && bid_orders.is_empty() {
             if let Some(px) = bid_price {
                 self.order_seq += 1;
                 self.tele.places.fetch_add(1, O::Relaxed);
+                let predicted_id = next_place_id;
+                next_place_id += 1;
+                let place_price = px - offset_raw;
+                self.log_placement(ctx, Side::Bid, place_price, QTY_PER_QUOTE_RAW, predicted_id);
                 actions.push(Action::PlaceLimit {
                     side: Side::Bid,
-                    price_raw: px - offset_raw,
+                    price_raw: place_price,
                     qty_raw: QTY_PER_QUOTE_RAW,
                     post_only: true,
                 });
@@ -269,9 +448,14 @@ impl Strategy for SignalQuoter {
             if let Some(px) = ask_price {
                 self.order_seq += 1;
                 self.tele.places.fetch_add(1, O::Relaxed);
+                // Consumes the id after the bid place (if it emitted) —
+                // this is the last place of the call, no increment needed.
+                let predicted_id = next_place_id;
+                let place_price = px + offset_raw;
+                self.log_placement(ctx, Side::Ask, place_price, QTY_PER_QUOTE_RAW, predicted_id);
                 actions.push(Action::PlaceLimit {
                     side: Side::Ask,
-                    price_raw: px + offset_raw,
+                    price_raw: place_price,
                     qty_raw: QTY_PER_QUOTE_RAW,
                     post_only: true,
                 });
@@ -279,6 +463,243 @@ impl Strategy for SignalQuoter {
         }
         actions
     }
+}
+
+impl SignalQuoter {
+    // --- Stage D (P6) side-band instrumentation -------------------------
+    // Everything below is measurement-only: it never reads tracked state
+    // in the decision path and returns nothing, so quoting behavior is
+    // bit-identical to the pre-instrumentation quoter (pinned by the
+    // control numbers asserted in `gate_pfill_calibration`).
+
+    /// Per-order lifecycle tracking (Stage D, P6 taxonomy).
+    ///
+    /// Simulator step order per event (sim.rs `step`): (1) stream apply —
+    /// book updates and trade queue depletion; (2) delayed-action
+    /// materialization (places/cancels); (4) strategy call. Therefore the
+    /// PREVIOUS call's `open_orders` snapshot is exactly the set of orders
+    /// resting during THIS event's stream-apply step, and:
+    /// * **Touch rule (conservative, per plan):** a resting BID at price P
+    ///   is touched when a trade prints at ≤ P while the order rests
+    ///   (ASK: trade ≥ P). The filling trade itself prints at exactly the
+    ///   order price, so every filled order is trivially "touched" —
+    ///   irrelevant, FILLED takes precedence in the taxonomy.
+    /// * An order present in the previous snapshot but absent from the
+    ///   current `open_orders` left the resting set between the two calls:
+    ///   fully filled by this event's trade, or its cancel materialized
+    ///   here. FILLED vs CANCELLED is resolved post-run against
+    ///   `SimReport::fills` by order id (partial fills included — any
+    ///   fill record makes the order FILLED).
+    fn track_lifecycle(&mut self, ctx: &dte_backtester::EventCtx<'_>) {
+        let current: Vec<u64> = ctx.open_orders.iter().map(|o| o.order_id).collect();
+        let trade_px = match ctx.event {
+            SimEvent::Trade { price, .. } => Some(price.raw()),
+            _ => None,
+        };
+        let Ok(mut log) = self.tele.places_log.lock() else {
+            return; // poisoned: a preceding panic unwinds the test anyway
+        };
+        for o in ctx.open_orders {
+            if let Some(&idx) = self.place_idx.get(&o.order_id) {
+                log[idx].ever_resting = true;
+            }
+        }
+        for id in &self.prev_resting {
+            let Some(&idx) = self.place_idx.get(id) else {
+                continue;
+            };
+            if let Some(tp) = trade_px {
+                let rec = &mut log[idx];
+                let touched = match rec.side {
+                    Side::Bid => tp <= rec.price_raw,
+                    Side::Ask => tp >= rec.price_raw,
+                };
+                rec.was_touched |= touched;
+            }
+            if !current.contains(id) {
+                log[idx].gone = true;
+            }
+        }
+        drop(log);
+        self.prev_resting = current;
+    }
+
+    /// Push one touch-level sample and prune the trailing
+    /// [`P6_DEPLETION_WINDOW_MS`] window. One entry per book event; the
+    /// deque stays window-sized because every book event prunes (a future
+    /// lookup's reference time is `t − window` with `t > now`, so samples
+    /// older than `now − window` can never be selected again).
+    fn record_touch_snapshot(&mut self, ctx: &dte_backtester::EventCtx<'_>) {
+        let now_ms = ctx.sim_time_ns / 1_000_000;
+        self.level_hist.push_back(TouchSample {
+            ts_ms: now_ms,
+            bid_px: ctx.book.best_bid().map(|p| p.raw()).unwrap_or(0),
+            bid_qty: ctx.book.best_bid_qty().map(|q| q.raw()).unwrap_or(0),
+            ask_px: ctx.book.best_ask().map(|p| p.raw()).unwrap_or(0),
+            ask_qty: ctx.book.best_ask_qty().map(|q| q.raw()).unwrap_or(0),
+        });
+        while self
+            .level_hist
+            .front()
+            .is_some_and(|s| s.ts_ms < now_ms - P6_DEPLETION_WINDOW_MS)
+        {
+            self.level_hist.pop_front();
+        }
+        // Pathological-rate guard (see P6_LEVEL_HIST_CAP): truncation is
+        // safe because the lookup falls back to the oldest retained sample.
+        while self.level_hist.len() > P6_LEVEL_HIST_CAP {
+            self.level_hist.pop_front();
+        }
+    }
+
+    /// Queue depletion rate of the level at `(side, price_raw)` over the
+    /// trailing [`P6_DEPLETION_WINDOW_MS`], raw qty per ms. `q_now` is the
+    /// decision-time level qty (the caller reads it from `ctx.book` — the
+    /// same [`book_level_qty`] lookup the q_ahead proxy uses). Reference
+    /// sample selection (documented fallback rule of the plan spec):
+    /// 1. the LAST touch-history sample at/before `now − window` matching
+    ///    the price — the level's state "N ms ago";
+    /// 2. else the OLDEST matching sample inside the window (the level did
+    ///    not exist as the touch that far back — e.g. the touch moved onto
+    ///    this price recently);
+    /// 3. else (the price never was the touch in the window — deeper
+    ///    offsets than the prod config) the neutral rate 0.0.
+    fn depletion_rate(&self, side: Side, price_raw: i64, now_ms: i64, q_now: i64) -> f64 {
+        let t_ref = now_ms - P6_DEPLETION_WINDOW_MS;
+        let mut qty_then: Option<(i64, i64)> = None; // (ts, qty) — rule 1, overwritten to the last match
+        let mut oldest_in_window: Option<(i64, i64)> = None; // rule 2 — first match kept
+        for s in &self.level_hist {
+            let (px, qty) = match side {
+                Side::Bid => (s.bid_px, s.bid_qty),
+                Side::Ask => (s.ask_px, s.ask_qty),
+            };
+            if px != price_raw {
+                continue;
+            }
+            if s.ts_ms <= t_ref {
+                qty_then = Some((s.ts_ms, qty));
+            } else if oldest_in_window.is_none() {
+                oldest_in_window = Some((s.ts_ms, qty));
+            }
+        }
+        let (ts_then, q_then) = match (qty_then, oldest_in_window) {
+            (Some(v), _) => v,
+            (None, Some(v)) => v,
+            (None, None) => return 0.0,
+        };
+        let elapsed_ms = now_ms - ts_then;
+        if elapsed_ms <= 0 {
+            return 0.0; // only possible for the just-recorded decision sample
+        }
+        (q_now - q_then) as f64 / elapsed_ms as f64
+    }
+
+    /// Log one post-only placement at decision time (feature semantics in
+    /// [`PlaceLog`]). The predicted order id must equal the id the
+    /// simulator will assign to this place: ids are consumed per
+    /// PlaceLimit in action order, and this call emits at most one bid
+    /// then one ask place.
+    fn log_placement(
+        &mut self,
+        ctx: &dte_backtester::EventCtx<'_>,
+        side: Side,
+        price_raw: i64,
+        qty_raw: i64,
+        predicted_id: u64,
+    ) {
+        let now_ms = ctx.sim_time_ns / 1_000_000;
+        let tick_raw = self.fcfg.tick.raw() as f64;
+        let touch_raw = match side {
+            Side::Bid => ctx.book.best_bid().map(|p| p.raw()),
+            Side::Ask => ctx.book.best_ask().map(|p| p.raw()),
+        };
+        let distance_ticks = match touch_raw {
+            Some(t) => (price_raw - t).abs() as f64 / tick_raw,
+            None => 0.0, // no touch to measure against (unreachable for a placed side)
+        };
+        // q_ahead proxy — the exact `materialize_place` rule (sim.rs):
+        // venue level qty + our own earlier resting orders at the same
+        // price, evaluated at decision time (this order is not resting
+        // yet, so it correctly excludes itself).
+        let venue_qty = book_level_qty(ctx.book, side, price_raw);
+        let mut q_ahead = venue_qty;
+        for o in ctx
+            .open_orders
+            .iter()
+            .filter(|o| o.side == side && o.price_raw == price_raw)
+        {
+            q_ahead += o.remaining_qty_raw;
+        }
+        // Depletion tracks the VENUE level (our own orders are not part of
+        // the venue feed) — equal to q_ahead under the prod config, which
+        // only places on an empty side.
+        let depletion_rate = self.depletion_rate(side, price_raw, now_ms, venue_qty);
+        let (spread_ticks, trade_rate, row_ts) = match self.last_row.as_ref() {
+            Some(r) => (r.spread_ticks, r.trade_rate, r.ts_ms),
+            // Unreachable: a placement requires a fold-model hit, which
+            // requires a feature row. Defensive defaults keep the log total.
+            None => (0.0, 0.0, now_ms),
+        };
+        let fold_idx = self
+            .folds
+            .iter()
+            .position(|(s, e, _)| row_ts >= *s && row_ts < *e)
+            .unwrap_or(usize::MAX); // same first-match predicate as `fold_model`
+        if let Ok(mut log) = self.tele.places_log.lock() {
+            log.push(PlaceLog {
+                order_id: predicted_id,
+                ts_ms: row_ts,
+                fold_idx,
+                side,
+                price_raw,
+                qty_raw,
+                distance_ticks,
+                q_ahead_proxy_raw: q_ahead,
+                size_raw: qty_raw,
+                spread_ticks,
+                trade_rate,
+                depletion_rate,
+                was_touched: false,
+                ever_resting: false,
+                gone: false,
+            });
+            self.place_idx.insert(predicted_id, log.len() - 1);
+        }
+    }
+}
+
+/// Venue level qty at `(side, price_raw)` — the exact
+/// `crates/backtester/src/sim.rs::level_qty` binary-search semantic
+/// (best-first sorted side), with an absent level mapped to 0 (the sim's
+/// `unwrap_or(0)`). This is the "venue qty at our price level" term of the
+/// place-time q_ahead proxy and the "level qty now" term of the depletion
+/// rate.
+fn book_level_qty(book: &dte_core::book::OrderBook, side: Side, price_raw: i64) -> i64 {
+    let s = match side {
+        Side::Bid => book.bids(),
+        Side::Ask => book.asks(),
+    };
+    let (mut lo, mut hi) = (0usize, s.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let Some((p, q)) = s.level(mid) else {
+            return 0;
+        };
+        if p == price_raw {
+            return q;
+        }
+        // Target better than probed price → target lies to the left.
+        let target_is_better = match side {
+            Side::Bid => price_raw > p,
+            Side::Ask => price_raw < p,
+        };
+        if target_is_better {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    0
 }
 
 /// No-op strategy: identical archive, zero quoting (determinism + archive
@@ -1328,4 +1749,607 @@ fn gate_huber_vs_ridge() {
         (s_ridge - 11.145).abs() < 5e-4,
         "control: committed Ridge α2 pooled Sharpe 11.145, got {s_ridge}"
     );
+}
+
+// --- Stage D (plan II.5, P6): P(Fill) dataset + calibration gate ---------
+
+/// Stage D (P6) per-order outcome classes (plan taxonomy). Classes 0–2 are
+/// the modeled dataset; `Rejected` / `StillResting` have no observable
+/// terminal outcome under the pinned config and are counted, never modeled.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum P6Class {
+    /// ≥ 1 fill record exists for the order (partial fills included — the
+    /// calibration question is "did the order get ANY fill").
+    Filled,
+    /// Cancelled while resting, never touched by a trade.
+    CancelBeforeTouch,
+    /// Cancelled while resting after ≥ 1 qualifying touch — the
+    /// executor-quality metric (a touched order SHOULD have filled).
+    CancelAfterTouch,
+    /// Place action never materialized into a resting order (post-only
+    /// cross / rate limit at materialization). Excluded, counted.
+    Rejected,
+    /// Still resting when the archive ended — no terminal outcome
+    /// observable. Excluded, counted.
+    StillResting,
+}
+
+const P6_N_CLASSES: usize = 5;
+
+/// Resolve one placement's outcome class. FILLED wins over everything
+/// (fills joined by order id — `SimReport::fills` carries the sim-assigned
+/// id, and the predicted ids of [`SignalQuoter::log_placement`] match it
+/// by construction: ids are consumed per PlaceLimit in action order).
+fn p6_class(rec: &PlaceLog, filled: &HashSet<u64>) -> P6Class {
+    if !rec.ever_resting {
+        P6Class::Rejected
+    } else if filled.contains(&rec.order_id) {
+        P6Class::Filled
+    } else if rec.gone {
+        if rec.was_touched {
+            P6Class::CancelAfterTouch
+        } else {
+            P6Class::CancelBeforeTouch
+        }
+    } else {
+        P6Class::StillResting
+    }
+}
+
+/// Class histogram of one symbol's placement log.
+fn classify_places(
+    log: &[PlaceLog],
+    fills: &[dte_backtester::FillRecord],
+) -> [usize; P6_N_CLASSES] {
+    let filled_ids: HashSet<u64> = fills.iter().map(|f| f.order_id).collect();
+    let mut counts = [0usize; P6_N_CLASSES];
+    for rec in log {
+        counts[p6_class(rec, &filled_ids) as usize] += 1;
+    }
+    counts
+}
+
+/// 1-D Newton solve for the Platt intercept correction `c`: minimizes the
+/// UNWEIGHTED binary cross-entropy over the train-calibration records with
+/// the feature weights FROZEN — the linear part `zᵢ` (model score minus
+/// its fitted intercept) is fixed and only the scalar log-odds shift `c`
+/// varies: `g(c) = Σᵢ (σ(zᵢ+c) − yᵢ)`, `h(c) = Σᵢ σ(zᵢ+c)(1−σ(zᵢ+c))`,
+/// iterate `c ← c − g/h` until `|g| < P6_NEWTON_G_TOL` or
+/// [`P6_NEWTON_MAX_ITER`] iterations (the BCE is strictly concave in `c`
+/// for two-class data, so the iteration converges monotonically).
+/// **Guarded step (documented):** `h` is non-negative and vanishes only
+/// when EVERY σ(zᵢ+c) saturates simultaneously (single-class calib data,
+/// or `c` already far beyond the data — no finite `c` improves the fit
+/// there); the denominator is floored at [`P6_NEWTON_H_GUARD`] (the
+/// `lin.rs` `PIVOT_EPS` philosophy) so the iteration stays total and
+/// deterministic instead of dividing by zero. Deterministic throughout:
+/// fixed start `c = 0`, fixed record order, no RNG.
+fn platt_intercept_newton(z: &[f64], y01: &[f64]) -> f64 {
+    assert_eq!(z.len(), y01.len(), "z/label length mismatch");
+    let mut c = 0.0_f64;
+    for _ in 0..P6_NEWTON_MAX_ITER {
+        let mut g = 0.0_f64;
+        let mut h = 0.0_f64;
+        for (i, &zi) in z.iter().enumerate() {
+            let p = sigmoid(zi + c);
+            g += p - y01[i];
+            h += p * (1.0 - p);
+        }
+        if g.abs() < P6_NEWTON_G_TOL {
+            break;
+        }
+        c -= g / h.max(P6_NEWTON_H_GUARD);
+    }
+    c
+}
+
+/// ASCII reliability diagram from [`reliability_bins`] (equal-width bins):
+/// one line per NON-EMPTY bin — mean-predicted vs observed-frequency bars
+/// on a shared 40-char scale, the honest calibration picture (empty bins
+/// are 0/0 noise, not "perfectly calibrated at 0").
+fn ascii_reliability(name: &str, bins: &[ReliabilityBin]) {
+    println!("  reliability diagram ({name}):");
+    println!(
+        "    {:>9} {:>7} {:>8} {:>8}  predicted|observed (40-char scale)",
+        "bin", "n", "mean_p", "freq_y"
+    );
+    for (b, bin) in bins.iter().enumerate() {
+        if bin.count == 0 {
+            continue;
+        }
+        let bar = |v: f64| "█".repeat((v * 40.0).round() as usize);
+        println!(
+            "    {:.1}-{:.1} {:>7} {:>8.4} {:>8.4}  {:<40}|{}",
+            b as f64 / bins.len() as f64,
+            (b + 1) as f64 / bins.len() as f64,
+            bin.count,
+            bin.mean_p,
+            bin.freq_y,
+            bar(bin.mean_p),
+            bar(bin.freq_y),
+        );
+    }
+}
+
+/// One symbol's P6 dataset slice.
+struct SymP6 {
+    sym: String,
+    counts: [usize; P6_N_CLASSES],
+    fill_records: usize,
+    /// Modeled records (classes FILLED + CANCEL_BEFORE_TOUCH):
+    /// `(is_train, feature row [6], label 0/1, distance_ticks, decision
+    /// ts_ms)` — the ts carries the train-side 75/25 time split
+    /// (train-fit / train-calib). `is_train` = placement fell in the
+    /// EARLIER half of this symbol's purged-WF fold windows (fold
+    /// boundaries reused as the OOS split).
+    records: Vec<(bool, [f64; 6], u8, f64, i64)>,
+}
+
+/// STAGE D — P(Fill) dataset + calibration gate (plan II.5, gate P6).
+///
+/// Runs the pinned production α2 quoter over all 3 symbols (one shared
+/// extraction per symbol via [`extract_and_fit`], exactly ONE simulator
+/// pass per symbol) and logs EVERY post-only placement at decision time
+/// (place-time features in [`PlaceLog`]: distance-to-touch, q_ahead proxy
+/// with the `sim.rs::materialize_place` semantics, order size, spread,
+/// trade rate, 250 ms queue-depletion rate). Per-order outcomes form the
+/// 3-class taxonomy — FILLED / CANCEL_BEFORE_TOUCH / CANCEL_AFTER_TOUCH
+/// (touch = any trade at ≤ P for bids / ≥ P for asks observed while the
+/// order rests; FILLED resolved by the `SimReport::fills` order-id join;
+/// class-3 CANCEL_AFTER_TOUCH records are EXCLUDED from training and
+/// their share is reported as the executor-quality metric).
+///
+/// Calibration: time-based OOS split aligned with the purged-WF fold
+/// windows (records in the EARLIER half of each symbol's fold windows
+/// train the model; records in the LATER half are the OOS test set —
+/// train-earlier/test-later with the fold boundaries as split keys).
+/// [`RidgeModel::fit_logistic_weighted`] with BALANCED class weights
+/// (`w_pos = N/(2·n_pos)`, `w_neg = N/(2·n_neg)` — Σw = N exactly, so λ
+/// keeps its unweighted scale meaning), λ=1e-2 (see
+/// [`P6_LOGISTIC_LAMBDA`]: the offset-0 dataset has constant features and
+/// NEEDS a positive λ), 50 iterations. OOS probabilities =
+/// `sigmoid(score)`; metrics vs the exp-decay baseline
+/// `p_fill(distance_ticks, k=0.5)` (authoritative `dte-pricing` §P4
+/// implementation via dev-dependency) evaluated on the SAME OOS records.
+///
+/// Recalibration iteration (the standard second half of the balanced-
+/// training procedure, NOT metric tuning): the train-side records are
+/// split BY TIME — the first 75% (train-fit) fit the same weighted
+/// logistic (balanced weights recomputed on train-fit, same λ/iters/tol),
+/// the last 25% (train-calib) recalibrate ONLY the intercept: feature
+/// weights FROZEN, linear part `z = score − fitted intercept`, and a 1-D
+/// Newton on the UNWEIGHTED BCE ([`platt_intercept_newton`]) finds the
+/// log-odds correction Δc (expected ≈ −ln(w_pos/w_neg) ≈ −2.4 — exactly
+/// the balanced-prior shift diagnosed in the stage-D report). OOS test
+/// records are UNTOUCHED by both steps; every train-side record still
+/// precedes its symbol's OOS windows, so fit < calib < test in time.
+/// Final recalibrated probability = `sigmoid(z + Δc)`. The verdict keys on
+/// ECE(recalibrated); the un-recalibrated logistic and exp-decay baseline
+/// columns stay for comparison.
+///
+/// The **P6 verdict is PRINTED, never asserted** (ECE(recalibrated) < 0.05 —
+/// same rule as the PBO sweep: an honest FAIL is a finding, not a broken
+/// pipeline). Mechanical asserts only: all three terminal classes present,
+/// non-empty train-fit / train-calib / OOS split with both classes in
+/// each, refit determinism (bit-identical model, Δc AND probabilities),
+/// and the CONTROL CHECK — pooled α2 fill records must equal the
+/// committed gate number 285, proving the P6 instrumentation left quoting
+/// behavior bit-identical.
+///
+/// ```sh
+/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/live" \
+///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_pfill_calibration --nocapture
+/// ```
+/// (run from `crates/alpha`).
+#[test]
+#[ignore = "P(Fill) calibration gate (P6) — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+fn gate_pfill_calibration() {
+    let t0 = std::time::Instant::now();
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+    );
+    let horizon_ms = 250;
+    let wf = WfConfig {
+        train_rows: 60_000,
+        test_rows: 10_000,
+        embargo_ms: 500,
+        label_horizon_ms: horizon_ms,
+    };
+    let sim_cfg = SimConfig::default();
+
+    let mut syms: Vec<SymP6> = Vec::new();
+    let mut total_placements = 0usize;
+    let mut total_fill_records = 0usize;
+
+    for (sym_dir, tick_raw) in SYMBOLS {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        // ONE shared extraction per symbol (the committed Ridge fold set —
+        // the prod α2 quoter path); ONE α2 sim pass per symbol (stage-D
+        // runtime rule: extraction dominates, the sim is the only
+        // per-test cost on top of it).
+        let (fold_specs, _huber_specs, _n_labeled, _events) =
+            extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
+        let offset_ms = cal_offset_ms(&files);
+        let mut strat = SignalQuoter::new(
+            QuoterCfg::prod(2.0),
+            sym_fcfg(tick_raw),
+            fold_specs
+                .iter()
+                .map(|(s, e, m)| (s + offset_ms, e + offset_ms, m.clone()))
+                .collect(),
+        );
+        let report = dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
+        let tele = strat.tele.clone();
+        let log: Vec<PlaceLog> = tele.places_log.lock().expect("places log readable").clone();
+        assert!(
+            log.iter().all(|r| r.fold_idx != usize::MAX),
+            "{sym_dir}: placement outside any fold window (bookkeeping bug)"
+        );
+
+        let counts = classify_places(&log, &report.fills);
+        total_placements += log.len();
+        total_fill_records += report.fills.len();
+
+        // OOS split: fold boundaries are the split keys. Records in folds
+        // [0, n_folds/2) → train; [n_folds/2, n_folds) → test. Modeled
+        // records only (FILLED = 1, CANCEL_BEFORE_TOUCH = 0;
+        // CANCEL_AFTER_TOUCH excluded per the plan taxonomy).
+        let n_folds = fold_specs.len();
+        let split_fold = n_folds / 2;
+        let filled_ids: HashSet<u64> = report.fills.iter().map(|f| f.order_id).collect();
+        let mut records = Vec::new();
+        for r in &log {
+            match p6_class(r, &filled_ids) {
+                P6Class::Filled => {
+                    records.push((
+                        r.fold_idx < split_fold,
+                        r.features(),
+                        1,
+                        r.distance_ticks,
+                        r.ts_ms,
+                    ));
+                }
+                P6Class::CancelBeforeTouch => {
+                    records.push((
+                        r.fold_idx < split_fold,
+                        r.features(),
+                        0,
+                        r.distance_ticks,
+                        r.ts_ms,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let cancels = counts[P6Class::CancelBeforeTouch as usize]
+            + counts[P6Class::CancelAfterTouch as usize];
+        println!(
+            "  placements={} filled={} cancel_before_touch={} cancel_after_touch={} rejected={} still_resting={} fill_records={}",
+            log.len(),
+            counts[P6Class::Filled as usize],
+            counts[P6Class::CancelBeforeTouch as usize],
+            counts[P6Class::CancelAfterTouch as usize],
+            counts[P6Class::Rejected as usize],
+            counts[P6Class::StillResting as usize],
+            report.fills.len(),
+        );
+        println!(
+            "  class-3 (cancel-after-touch) share: {:.3} of cancellations, {:.3} of all placements (executor-quality metric)",
+            counts[P6Class::CancelAfterTouch as usize] as f64 / cancels.max(1) as f64,
+            counts[P6Class::CancelAfterTouch as usize] as f64 / log.len().max(1) as f64,
+        );
+        println!(
+            "  fold windows: {n_folds}, split at fold {split_fold} (earlier→train, later→test)"
+        );
+        println!("  t={:?}", t0.elapsed());
+        syms.push(SymP6 {
+            sym: sym_dir.to_string(),
+            counts,
+            fill_records: report.fills.len(),
+            records,
+        });
+    }
+
+    // --- pooled (3-symbol) dataset ---
+    let mut train_recs: Vec<([f64; 6], u8, f64, i64)> = Vec::new();
+    let mut test_recs: Vec<([f64; 6], u8, f64)> = Vec::new();
+    let mut pooled_counts = [0usize; P6_N_CLASSES];
+    for s in &syms {
+        for (ci, c) in s.counts.iter().enumerate() {
+            pooled_counts[ci] += c;
+        }
+        for &(is_train, feats, label, dist, ts) in &s.records {
+            if is_train {
+                train_recs.push((feats, label, dist, ts));
+            } else {
+                test_recs.push((feats, label, dist));
+            }
+        }
+    }
+    // Recalibration discipline: the train-side records are split BY TIME —
+    // stable sort on the decision ts (ties keep pool order → deterministic);
+    // first 75% train-fit the weighted logistic, last 25% train-calib the
+    // intercept only. Every train-side record still precedes its symbol's
+    // OOS test windows, so fit < calib < test in time on each symbol.
+    train_recs.sort_by(|a, b| a.3.cmp(&b.3));
+    let fit_n = train_recs.len() * P6_TRAIN_FIT_SHARE.0 / P6_TRAIN_FIT_SHARE.1;
+    let (train_fit, train_calib) = train_recs.split_at(fit_n);
+    let n_train = train_fit.len();
+    let n_calib = train_calib.len();
+    let mut train_x: Vec<f64> = Vec::with_capacity(n_train * 6);
+    let mut train_y01: Vec<f64> = Vec::with_capacity(n_train);
+    for &(feats, label, _, _) in train_fit {
+        train_x.extend_from_slice(&feats);
+        train_y01.push(f64::from(label));
+    }
+    let n_test = test_recs.len();
+    let n_pos_train = train_y01.iter().filter(|&&v| v == 1.0).count();
+    let n_neg_train = n_train - n_pos_train;
+    let n_pos_calib = train_calib.iter().filter(|(_, y, _, _)| *y == 1).count();
+    let n_pos_test = test_recs.iter().filter(|(_, y, _)| *y == 1).count();
+    let pos_rate_train = n_pos_train as f64 / n_train.max(1) as f64;
+    let pos_rate_calib = n_pos_calib as f64 / n_calib.max(1) as f64;
+    let base_rate = n_pos_test as f64 / n_test.max(1) as f64;
+
+    // Balanced class weights on the TRAIN-FIT frequencies (Σw = N exactly).
+    let w_pos = n_train as f64 / (2.0 * n_pos_train.max(1) as f64);
+    let w_neg = n_train as f64 / (2.0 * n_neg_train.max(1) as f64);
+    let train_w: Vec<f64> = train_y01
+        .iter()
+        .map(|&y| if y == 1.0 { w_pos } else { w_neg })
+        .collect();
+
+    let model = RidgeModel::fit_logistic_weighted(
+        &train_x,
+        &train_y01,
+        &train_w,
+        n_train,
+        6,
+        P6_LOGISTIC_LAMBDA,
+        P6_LOGISTIC_MAX_ITER,
+        P6_LOGISTIC_TOL,
+    );
+
+    // Platt intercept recalibration on train-calib: weights FROZEN, the
+    // linear part z strips the fitted intercept, and the 1-D unweighted
+    // BCE Newton finds the scalar log-odds correction Δc.
+    let z_calib: Vec<f64> = train_calib
+        .iter()
+        .map(|&(feats, _, _, _)| model.predict(&feats) - model.intercept)
+        .collect();
+    let y_calib: Vec<f64> = train_calib
+        .iter()
+        .map(|&(_, y, _, _)| f64::from(y))
+        .collect();
+    let c_corr = platt_intercept_newton(&z_calib, &y_calib);
+
+    // OOS probabilities + baseline, evaluated on the SAME records — the
+    // test set is untouched by both steps (train-fit and train-calib).
+    let mut p_log: Vec<f64> = Vec::with_capacity(n_test);
+    let mut p_recal: Vec<f64> = Vec::with_capacity(n_test);
+    let mut p_base: Vec<f64> = Vec::with_capacity(n_test);
+    let mut y_test: Vec<u8> = Vec::with_capacity(n_test);
+    for &(feats, label, dist) in &test_recs {
+        let score = model.predict(&feats);
+        p_log.push(sigmoid(score));
+        p_recal.push(sigmoid(score - model.intercept + c_corr));
+        p_base.push(p_fill(dist, P6_BASELINE_K));
+        y_test.push(label);
+    }
+
+    // Mechanical determinism probe: refit → bit-identical model, Δc AND
+    // OOS probabilities (no RNG anywhere in either fit path).
+    let model_refit = RidgeModel::fit_logistic_weighted(
+        &train_x,
+        &train_y01,
+        &train_w,
+        n_train,
+        6,
+        P6_LOGISTIC_LAMBDA,
+        P6_LOGISTIC_MAX_ITER,
+        P6_LOGISTIC_TOL,
+    );
+    assert_eq!(
+        model, model_refit,
+        "determinism probe: logistic refit must be bit-identical"
+    );
+    let z_calib2: Vec<f64> = train_calib
+        .iter()
+        .map(|&(feats, _, _, _)| model_refit.predict(&feats) - model_refit.intercept)
+        .collect();
+    let c_corr2 = platt_intercept_newton(&z_calib2, &y_calib);
+    assert_eq!(
+        c_corr.to_bits(),
+        c_corr2.to_bits(),
+        "determinism probe: recalibration must be bit-identical"
+    );
+    for (i, &(feats, _, _)) in test_recs.iter().enumerate() {
+        let score2 = model_refit.predict(&feats);
+        let p_log2 = sigmoid(score2);
+        assert_eq!(
+            p_log[i].to_bits(),
+            p_log2.to_bits(),
+            "determinism probe: OOS probability {i} changed on refit"
+        );
+        let p_recal2 = sigmoid(score2 - model_refit.intercept + c_corr2);
+        assert_eq!(
+            p_recal[i].to_bits(),
+            p_recal2.to_bits(),
+            "determinism probe: recalibrated OOS probability {i} changed on refit"
+        );
+    }
+
+    // --- metric table (recalibrated logistic vs raw logistic vs baseline) ---
+    let metric_row = |name: &str, p: &[f64]| -> (String, f64, f64) {
+        let (prec05, rec05) = precision_recall_at(p, &y_test, 0.5);
+        let (precb, recb) = precision_recall_at(p, &y_test, base_rate);
+        let row = format!(
+            "{:<22} {:>8.4} {:>9.4} {:>9.4} {:>6.3} {:>7.3} {:>7.3} {:>7.3} {:>7.3}",
+            name,
+            brier_score(p, &y_test),
+            log_loss(p, &y_test),
+            ece(p, &y_test, 10),
+            roc_auc(p, &y_test),
+            prec05,
+            rec05,
+            precb,
+            recb,
+        );
+        (row, ece(p, &y_test, 10), roc_auc(p, &y_test))
+    };
+    println!("=== P(Fill) CALIBRATION GATE (P6) — pooled 3 symbols, prod α2 ===");
+    println!("archive: {total_placements} placements logged, {total_fill_records} fill records");
+    println!(
+        "class counts (pooled): filled={} cancel_before_touch={} cancel_after_touch={} | excluded: rejected={} still_resting={}",
+        pooled_counts[P6Class::Filled as usize],
+        pooled_counts[P6Class::CancelBeforeTouch as usize],
+        pooled_counts[P6Class::CancelAfterTouch as usize],
+        pooled_counts[P6Class::Rejected as usize],
+        pooled_counts[P6Class::StillResting as usize],
+    );
+    let cancels_pooled = pooled_counts[P6Class::CancelBeforeTouch as usize]
+        + pooled_counts[P6Class::CancelAfterTouch as usize];
+    println!(
+        "class-3 share (pooled): {:.3} of cancellations, {:.3} of all placements",
+        pooled_counts[P6Class::CancelAfterTouch as usize] as f64 / cancels_pooled.max(1) as f64,
+        pooled_counts[P6Class::CancelAfterTouch as usize] as f64 / total_placements.max(1) as f64,
+    );
+    println!(
+        "modeled dataset: {} records — train-fit {} (pos rate {:.4}), train-calib {} (pos rate {:.4}), test {} (base rate {:.4})",
+        n_train + n_calib + n_test,
+        n_train,
+        pos_rate_train,
+        n_calib,
+        pos_rate_calib,
+        n_test,
+        base_rate
+    );
+    println!(
+        "OOS split: earlier half of each symbol's purged-WF fold windows → train-side, later half → test (fold boundaries reused, purge respected by construction); train-side split BY TIME: first {}/{} → train-fit, last {} → train-calib",
+        P6_TRAIN_FIT_SHARE.0,
+        P6_TRAIN_FIT_SHARE.1,
+        n_calib,
+    );
+    println!(
+        "logistic: fit_logistic_weighted on train-fit, balanced weights w_pos={w_pos:.3} w_neg={w_neg:.3}, λ={P6_LOGISTIC_LAMBDA}, {P6_LOGISTIC_MAX_ITER} iters, tol {P6_LOGISTIC_TOL:e}"
+    );
+    println!(
+        "recalibration: Platt intercept refit on train-calib (weights FROZEN, UNWEIGHTED BCE, 1-D Newton g/h, tol {P6_NEWTON_G_TOL:e}, {} iters) — Δc = {c_corr:+.4} log-odds (expected ≈ −ln(w_pos/w_neg) = {:+.4})",
+        P6_NEWTON_MAX_ITER,
+        -(w_pos / w_neg).ln(),
+    );
+    println!(
+        "baseline: dte-pricing p_fill(distance_ticks, k={P6_BASELINE_K}) — §P4 contract default (prod offset 0 ⇒ distance ≡ 0 ⇒ constant P=1, the honest naive reference)"
+    );
+    println!("OOS records: {n_test}");
+    println!(
+        "{:<22} {:>8} {:>9} {:>9} {:>6} {:>7} {:>7} {:>7} {:>7}",
+        "model", "Brier", "log_loss", "ECE(10)", "AUC", "P@0.5", "R@0.5", "P@base", "R@base"
+    );
+    let (row_l, ece_l, _auc_l) = metric_row("logistic(weighted)", &p_log);
+    let (row_r, ece_r, auc_r) = metric_row("logistic+recalib", &p_recal);
+    let (row_b, _, _) = metric_row("exp-decay p_fill(0.5)", &p_base);
+    println!("{row_l}");
+    println!("{row_r}");
+    println!("{row_b}");
+    ascii_reliability("logistic(weighted)", &reliability_bins(&p_log, &y_test, 10));
+    ascii_reliability("logistic+recalib", &reliability_bins(&p_recal, &y_test, 10));
+    ascii_reliability(
+        "exp-decay baseline",
+        &reliability_bins(&p_base, &y_test, 10),
+    );
+
+    // P6 verdict — PRINTED, never asserted (plan rule, PBO-sweep style);
+    // keyed on the RECALIBRATED probabilities (the raw logistic column is
+    // kept for the before/after comparison).
+    let pass = ece_r < P6_ECE_GATE;
+    println!(
+        "P6 GATE: {} — ECE(recalibrated) = {ece_r:.4} (gate < {P6_ECE_GATE}); AUC = {auc_r:.2}; intercept correction Δc = {c_corr:+.4} log-odds (raw logistic ECE was {ece_l:.4}, report-only)",
+        if pass { "PASS" } else { "FAIL" }
+    );
+    println!("total runtime: {:?}", t0.elapsed());
+
+    // --- mechanical asserts only (the P6 verdict is reported above) ---
+    for s in &syms {
+        assert!(
+            s.fill_records > 0,
+            "{}: no fill records — quoting never engaged",
+            s.sym
+        );
+    }
+    assert!(
+        pooled_counts[P6Class::Filled as usize] > 0
+            && pooled_counts[P6Class::CancelBeforeTouch as usize] > 0
+            && pooled_counts[P6Class::CancelAfterTouch as usize] > 0,
+        "dataset needs all three terminal classes (filled / cancel-before-touch / cancel-after-touch)"
+    );
+    assert!(
+        n_train > 0 && n_calib > 0 && n_test > 0,
+        "empty train-fit/train-calib/OOS split"
+    );
+    assert!(
+        n_pos_train > 0 && n_neg_train > 0,
+        "both classes needed in train-fit (balanced weights undefined otherwise)"
+    );
+    assert!(
+        n_pos_calib > 0 && n_pos_calib < n_calib,
+        "both classes needed in train-calib (intercept recalibration undefined otherwise)"
+    );
+    assert!(
+        n_pos_test > 0 && n_pos_test < n_test,
+        "both classes needed in test (AUC undefined otherwise)"
+    );
+    // CONTROL CHECK: the instrumented quoter must reproduce the committed
+    // gate's pooled α2 fill records exactly (285) — proof the P6 logging
+    // left quoting behavior bit-identical (cf. `gate_huber_vs_ridge`).
+    assert_eq!(
+        total_fill_records, 285,
+        "control: committed Ridge α2 pooled fill records changed"
+    );
+}
+
+/// Stage D (lin.rs contract): [`RidgeModel::fit_logistic_weighted`] with
+/// uniform weights must reproduce [`RidgeModel::fit_logistic`]
+/// **bit-for-bit** (multiplication by 1.0 is exact in IEEE-754, so every
+/// gradient/Hessian accumulation term is unchanged), and non-uniform
+/// weights must actually move the fit. Lives here because `tests/models.rs`
+/// is outside this stage's file footprint.
+#[test]
+fn fit_logistic_weighted_uniform_is_bit_identical() {
+    let (n, p) = (64usize, 3usize);
+    let mut x = Vec::with_capacity(n * p);
+    let mut y01 = Vec::with_capacity(n);
+    for i in 0..n {
+        // deterministic (no RNG): lattice + integer-hash mix
+        let a = (i as f64) * 0.1 - 3.1;
+        let b = ((i.wrapping_mul(2654435761) >> 13) % 61) as f64 / 61.0 - 0.5;
+        let c = if i % 3 == 0 { 1.0 } else { -1.0 };
+        x.extend_from_slice(&[a, b, c]);
+        y01.push(if a * 0.8 + b * 2.0 + c * 0.5 > 0.0 {
+            1.0
+        } else {
+            0.0
+        });
+    }
+    assert!(y01.contains(&1.0) && y01.contains(&0.0));
+
+    let m1 = RidgeModel::fit_logistic(&x, &y01, n, p, 1e-2, 50, 1e-9);
+    let ones = vec![1.0; n];
+    let m2 = RidgeModel::fit_logistic_weighted(&x, &y01, &ones, n, p, 1e-2, 50, 1e-9);
+    assert_eq!(
+        m1, m2,
+        "uniform weights must reproduce fit_logistic bit-for-bit"
+    );
+
+    // Non-uniform weights are actually applied (positives up-weighted).
+    let w: Vec<f64> = y01
+        .iter()
+        .map(|&y| if y == 1.0 { 4.0 } else { 1.0 })
+        .collect();
+    let m3 = RidgeModel::fit_logistic_weighted(&x, &y01, &w, n, p, 1e-2, 50, 1e-9);
+    assert_ne!(m1, m3, "up-weighting the positives must move the fit");
+    // Determinism probe: same inputs → bit-identical model.
+    let m4 = RidgeModel::fit_logistic_weighted(&x, &y01, &w, n, p, 1e-2, 50, 1e-9);
+    assert_eq!(m3, m4);
 }

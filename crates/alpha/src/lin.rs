@@ -365,7 +365,10 @@ impl RidgeModel {
 
     /// Fit L2-regularized logistic regression by Newton–Raphson on binary
     /// targets `y01 ∈ {0, 1}` (f64 values; anything else panics —
-    /// documented contract).
+    /// documented contract). Uniform per-sample weights — the exact
+    /// delegate of [`RidgeModel::fit_logistic_weighted`] with
+    /// `wᵢ = 1.0` (bit-identical by construction: multiplication by 1.0
+    /// is exact in IEEE-754, so the accumulation terms are unchanged).
     ///
     /// **`predict` for [`ModelKind::Logistic`] returns the LINEAR SCORE
     /// (log-odds), NOT a probability.** Probability = `sigmoid(score)`
@@ -401,7 +404,61 @@ impl RidgeModel {
         max_iter: usize,
         tol: f64,
     ) -> RidgeModel {
+        let ones = vec![1.0; n];
+        Self::fit_logistic_weighted(x, y01, &ones, n, p, lambda, max_iter, tol)
+    }
+
+    /// Sample-weighted variant of [`RidgeModel::fit_logistic`]: per-sample
+    /// weights `w_i ≥ 0` multiply the per-sample log-likelihood terms, i.e.
+    /// the weighted negative log-likelihood
+    /// `−Σᵢ wᵢ·[yᵢ·ln μᵢ + (1−yᵢ)·ln(1−μᵢ)] + λ‖w‖²/2` is minimized by the
+    /// same L2-regularized Newton–Raphson. Gradient and Hessian accumulate
+    /// `wᵢ·(μᵢ − yᵢ)·x̃ᵢⱼ` and `wᵢ·μᵢ(1−μᵢ)·x̃ᵢⱼx̃ᵢₖ` — the same effect as
+    /// the Huber-IRLS √w row-scaling pattern
+    /// ([`RidgeModel::fit_huber`]'s `weighted_ridge`), applied here inside
+    /// the Newton accumulation. The intended consumer is **balanced class
+    /// weighting** for imbalanced calibration datasets (`w_pos = N/(2·n_pos)`,
+    /// `w_neg = N/(2·n_neg)`), e.g. the P(Fill) gate.
+    ///
+    /// * All-at-1.0 weights reproduce [`RidgeModel::fit_logistic`]
+    ///   **bit-for-bit** (multiplication by 1.0 is exact — pinned by the
+    ///   `fit_logistic_weighted_uniform_is_bit_identical` test).
+    /// * Weights are NOT renormalized: the objective scales with
+    ///   `Σᵢ wᵢ`, so `λ` acts on the same standardized scale regardless of
+    ///   the weight scale (balanced weights keep `Σᵢ wᵢ = N` exactly, so
+    ///   `λ` keeps its unweighted meaning).
+    /// * Same machinery as [`RidgeModel::fit_logistic`]: zero-start,
+    ///   unregularized intercept, gradient-norm early stop, per-update
+    ///   NaN/±inf rollback guard, deterministic single-threaded sweep.
+    ///
+    /// Panics under the [`RidgeModel::fit_logistic`] contract, plus when
+    /// `w.len() != n` or any `wᵢ` is negative or non-finite (a negative
+    /// weight breaks the concavity of the weighted log-likelihood and can
+    /// void the Hessian's positive definiteness; NaN would poison the
+    /// iterates — both surface loudly instead of silently).
+    // 8-arg signature mirrors [`RidgeModel::fit_logistic`] / `fit_huber` /
+    // `fit_elastic_net` (the pinned §2.2 fit-contract shape); splitting it
+    // into a params struct would break the documented API.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn fit_logistic_weighted(
+        x: &[f64],
+        y01: &[f64],
+        w: &[f64],
+        n: usize,
+        p: usize,
+        lambda: f64,
+        max_iter: usize,
+        tol: f64,
+    ) -> RidgeModel {
         assert_fit_shape(x, y01, n, p);
+        assert_eq!(w.len(), n, "w length must equal n");
+        for (i, &wi) in w.iter().enumerate() {
+            assert!(
+                wi.is_finite() && wi >= 0.0,
+                "w[{i}] = {wi} must be finite and non-negative"
+            );
+        }
         for (i, &v) in y01.iter().enumerate() {
             assert!(
                 v == 0.0 || v == 1.0,
@@ -421,8 +478,9 @@ impl RidgeModel {
             for i in 0..n {
                 let score = dot_row(&xs, &theta, i, p) + theta[p];
                 let mu = sigmoid(score);
-                let var = mu * (1.0 - mu);
-                let resid = mu - y01[i];
+                let wi = w[i];
+                let var = wi * (mu * (1.0 - mu));
+                let resid = wi * (mu - y01[i]);
                 for j in 0..m {
                     let xij = if j < p { xs[i * p + j] } else { 1.0 };
                     g[j] += resid * xij;

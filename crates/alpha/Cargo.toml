@@ -12,6 +12,14 @@ dte-recfmt = { path = "../recfmt" }
 [dev-dependencies]
 dte-venue = { path = "../venue" }
 dte-backtester = { path = "../backtester" }
+# P(Fill) calibration gate (Этап II.5 / stage D): the exp-decay BASELINE
+# column must be the authoritative production `p_fill` (§P4, k default
+# 0.5), not a reimplementation — train-serve parity for the model being
+# calibrated against. Workspace-internal path dev-dependency (precedent:
+# the stress-gate harness uses `dte-risk` the same way, strategy
+# Cargo.toml III.3.3); dte-pricing's own normal dep on dte-alpha forms a
+# dev-cycle, which Cargo supports (dev-deps never feed the lib build).
+dte-pricing = { path = "../pricing" }
 criterion.workspace = true
 
 [[bench]]

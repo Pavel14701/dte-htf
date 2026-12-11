@@ -368,6 +368,7 @@ dependencies = [
  "criterion",
  "dte-backtester",
  "dte-core",
+ "dte-pricing",
  "dte-recfmt",
  "dte-venue",
 ]
