@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[lib]
+name = "dte_runner"
+path = "src/lib.rs"
+
 [[bin]]
 name = "dte-runner"
 path = "src/main.rs"
@@ -20,6 +24,10 @@ dte-oms = { path = "../oms" }
 dte-recorder = { path = "../recorder" }
 dte-bybit = { path = "../bybit" }
 dte-venue = { path = "../venue" }
+dte-backtester = { path = "../backtester" }
 serde_json = "1"
 tungstenite = { version = "0.24", features = ["native-tls"] }
 ureq = { version = "2", features = ["native-tls", "json"] }
+
+[dev-dependencies]
+criterion.workspace = true

@@ -479,6 +479,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "dte-runner"
+version = "0.1.0"
+dependencies = [
+ "criterion",
+ "dte-alpha",
+ "dte-backtester",
+ "dte-bybit",
+ "dte-core",
+ "dte-oms",
+ "dte-pricing",
+ "dte-recfmt",
+ "dte-recorder",
+ "dte-risk",
+ "dte-strategy",
+ "dte-venue",
+ "serde_json",
+ "tungstenite",
+ "ureq",
+]
+
+[[package]]
 name = "dte-strategy"
 version = "0.1.0"
 dependencies = [
