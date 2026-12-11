@@ -51,7 +51,23 @@ P_ask = FairValue + δ_ask
 
 ## P4. P(Fill) — вероятностная модель
 
-- Параметрическая: P(fill) = exp(−k · distance_ticks) где distance_ticks =
+> **Статус 2026-12-12 (PR №6, этап D/I): реализована калиброванная logistic-модель.**
+> `PFillModel` (pricing, обёртка над RidgeModel kind=Logistic + `sigmoid`): 6 фичей
+> [distance_ticks, q_ahead_proxy, size, spread_ticks, trade_rate, queue_depletion_rate],
+> balanced-weights обучение + **Platt-рекалибровка intercept'а** (веса заморожены,
+> 1-D Newton на unweighted BCE; Δc = −2.3485 log-odds — теория предсказывала −2.2586).
+> Обучение — на 3-классовом датасете из gate harness (FILLED / CANCEL_BEFORE_TOUCH /
+> CANCEL_AFTER_TOUCH — третий класс исключён как токсичный, его доля = метрика
+> качества исполнителя). Гейт P6 ниже — PASS (ECE 0.0342).
+> **exp-decay `p_fill(d, k)` остаётся fallback** (семантика/гейты не изменились);
+> при prod offset-0 котировании он вырождается в константу P=1 (distance ≡ 0) —
+> осмыслен только при off-touch котировании.
+> Known traps зафиксированы: дисбаланс классов (константный предиктор даёт
+> «хороший» Brier при AUC ровно 0.5 → AUC обязателен в отчётах);balanced-сдвиг
+> intercept'а → рекалибровка обязательна; q_ahead — прокси place-time (семантика
+> материализации симулятора, `FillRecord.q_ahead_at_fill` — валидационный якорь).
+
+- Параметрическая (fallback): P(fill) = exp(−k · distance_ticks) где distance_ticks =
   |quote_price − best_price| / tick_size
 - k — калибруется на архиве: для каждого trade, считаем сколько ордеров на
   нашем уровне было бы заполнено (queue depletion) и какой was our distance
@@ -80,7 +96,7 @@ P_ask = FairValue + δ_ask
 | Adverse mark-out | synthetic: заполнение перед drop → markout < 0 |
 | Fair value precision | known-answer: MP на crafted book |
 | GLFT calibration | параметр γ стабильна на двух половинах архива |
-| P(Fill) reliability | reliability diagram на archive test-folds |
+| P(Fill) reliability | reliability diagram на archive test-folds — **✅ 2026-12-12, числовой гейт: ECE(logistic recalibrated) = 0.0342 < 0.05 на OOS (AUC 0.895); diagram печатается как артефакт, гейт — по ECE (`gate_pfill_calibration`)** |
 
 ## 7. Вне scope v0
 
