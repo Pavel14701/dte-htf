@@ -31,7 +31,10 @@
 //!    every further placement is blocked.
 //! 7. **Strategy** — [`EventCtx`] (book + position + open-order view +
 //!    sim time) → `Vec<Action>`; book events only drive the regime
-//!    machine (the strategy's own contract).
+//!    machine (the strategy's own contract). The stage is generic over
+//!    the [`Strategy`] trait: production runs [`SignalStrategy`]
+//!    (default), the dry-run/test harness runs [`NoOpStrategy`] — which
+//!    never acts, so manual orders rest untouched across cycles.
 //! 8. **Gates** — per `Action::PlaceLimit`: kill gate →
 //!    [`check_place`] (position/notional/open-orders; violations increment
 //!    [`PipelineStats::risk_blocks`], nothing is sent) →
@@ -307,6 +310,23 @@ impl EventSource for ScriptedSource {
     }
 }
 
+/// The strategy-side harness counterpart of [`ScriptedSource`]:
+/// implements [`Strategy`] and never emits an action. With this stage the
+/// pipeline runs its full gate chain (archive → paper fills → kill
+/// switch → manual entry) while strategy quoting/cancels stay silent —
+/// manual orders ([`Pipeline::place_manual`]) rest untouched across
+/// cycles. Contrast the production [`SignalStrategy`]: its wanted-quote
+/// reconciliation cancels every resting order that does not match the
+/// current regime, including *all* resting orders in `Regime::Flat`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoOpStrategy;
+
+impl Strategy for NoOpStrategy {
+    fn on_event(&mut self, _ctx: &EventCtx<'_>) -> Vec<Action> {
+        Vec::new()
+    }
+}
+
 /// The v0 default model: 8 features, zero weights and intercept —
 /// `predict` returns `0.0`, so `signal_raw = 0` and the strategy stays in
 /// [`dte_strategy::Regime::Flat`]. Running paper without an explicit model
@@ -330,12 +350,14 @@ pub fn load_model_file(path: &Path) -> Result<RidgeModel, PipelineError> {
 }
 
 /// Per-symbol runner state: feed, recorder, strategy, book mirror, OMS
-/// ledger, risk gates and PnL/equity accounting.
-struct SymbolRunner<S: EventSource> {
+/// ledger, risk gates and PnL/equity accounting. Generic over the
+/// strategy stage (`St: Strategy`) — production [`SignalStrategy`],
+/// harness [`NoOpStrategy`].
+struct SymbolRunner<S: EventSource, St: Strategy> {
     meta: SymbolMeta,
     source: S,
     recorder: Recorder,
-    strategy: SignalStrategy,
+    strategy: St,
     strategy_cfg: StrategyConfig,
     /// Pipeline-level extractor (observability seam — identical inputs to
     /// the strategy's internal one, see the module docs).
@@ -366,20 +388,20 @@ struct SymbolRunner<S: EventSource> {
     open_view: Vec<OpenOrderView>,
 }
 
-impl<S: EventSource> SymbolRunner<S> {
+impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
     fn new(
         meta: SymbolMeta,
         source: S,
         recorder: Recorder,
+        strategy: St,
         strategy_cfg: StrategyConfig,
         obs_model: RidgeModel,
         feat_cfg: FeatureConfig,
-    ) -> SymbolRunner<S> {
+    ) -> SymbolRunner<S, St> {
         let limits = PositionLimits {
             max_position_raw: strategy_cfg.position_cap_raw,
             ..PositionLimits::default()
         };
-        let strategy = SignalStrategy::new(strategy_cfg, obs_model.clone());
         SymbolRunner {
             meta,
             source,
@@ -404,15 +426,6 @@ impl<S: EventSource> SymbolRunner<S> {
             clordid_seq: 0,
             open_view: Vec::new(),
         }
-    }
-
-    /// Swap the model (strategy + observability). Startup-only seam:
-    /// rebuilding the strategy resets its feature/mark-out state — call
-    /// before the first `poll_cycle`.
-    fn set_model(&mut self, model: RidgeModel) {
-        self.obs_model = model.clone();
-        self.strategy = SignalStrategy::new(self.strategy_cfg, model);
-        self.last_signal = None;
     }
 
     /// One polled item: archive → project → book → signal → fills →
@@ -735,6 +748,18 @@ impl<S: EventSource> SymbolRunner<S> {
     }
 }
 
+impl<S: EventSource> SymbolRunner<S, SignalStrategy> {
+    /// Swap the model (strategy + observability). Startup-only seam:
+    /// rebuilding the strategy resets its feature/mark-out state — call
+    /// before the first `poll_cycle`. A model swap needs a model-driven
+    /// strategy, hence the [`SignalStrategy`] runner only.
+    fn set_model(&mut self, model: RidgeModel) {
+        self.obs_model = model.clone();
+        self.strategy = SignalStrategy::new(self.strategy_cfg, model);
+        self.last_signal = None;
+    }
+}
+
 /// One fill applied to the position triple
 /// `(position_raw, avg_entry_raw, realized_quote_e10)` — pure integer
 /// state update (weighted-average entry; realized PnL on the reducing
@@ -838,21 +863,23 @@ fn unix_ns_now() -> i64 {
 ///
 /// Generic over the feed source (`S: EventSource`) — production
 /// constructs [`Pipeline::new`] (Bybit), tests inject [`ScriptedSource`]s
-/// via [`Pipeline::with_sources`].
-pub struct Pipeline<S: EventSource> {
-    runners: Vec<SymbolRunner<S>>,
+/// via [`Pipeline::with_sources`]. Generic over the strategy stage too
+/// (`St: Strategy`, default [`SignalStrategy`]): [`Pipeline::with_strategies`]
+/// swaps it (offline tests / dry runs under [`NoOpStrategy`]).
+pub struct Pipeline<S: EventSource, St: Strategy = SignalStrategy> {
+    runners: Vec<SymbolRunner<S, St>>,
     cfg: PipelineConfig,
     stats: PipelineStats,
     started_at: Instant,
     max_runtime: Option<Duration>,
 }
 
-impl Pipeline<BybitFeed> {
+impl Pipeline<BybitFeed, SignalStrategy> {
     /// Production constructor: connect one [`BybitFeed`] per configured
     /// symbol (async connect — early `poll()`s may return `None` while the
     /// reader threads connect), one recorder archive per symbol.
     /// [`RunMode::Live`] fails with [`PipelineError::LiveNotImplemented`].
-    pub fn new(cfg: PipelineConfig) -> Result<Pipeline<BybitFeed>, PipelineError> {
+    pub fn new(cfg: PipelineConfig) -> Result<Pipeline<BybitFeed, SignalStrategy>, PipelineError> {
         validate_config(&cfg)?;
         let mut sources = Vec::with_capacity(cfg.symbols.len());
         for (i, sym) in cfg.symbols.iter().enumerate() {
@@ -865,15 +892,54 @@ impl Pipeline<BybitFeed> {
     }
 }
 
-impl<S: EventSource> Pipeline<S> {
-    /// Source-injected constructor (offline tests, replay harnesses).
-    /// `sources` must match `cfg.symbols` one-to-one **in order** (the
-    /// order defines the registry-id mapping). Recorders open immediately;
-    /// files are created lazily on the first record.
+impl<S: EventSource> Pipeline<S, SignalStrategy> {
+    /// Source-injected constructor (offline tests, replay harnesses):
+    /// builds the production [`SignalStrategy`] per symbol over the
+    /// [`zero_signal_model`] (swap it with [`Pipeline::set_model`]; a
+    /// different strategy stage entirely goes through
+    /// [`Pipeline::with_strategies`]). `sources` must match `cfg.symbols`
+    /// one-to-one **in order** (the order defines the registry-id
+    /// mapping). Recorders open immediately; files are created lazily on
+    /// the first record.
     pub fn with_sources(
         cfg: PipelineConfig,
         sources: Vec<(String, S)>,
-    ) -> Result<Pipeline<S>, PipelineError> {
+    ) -> Result<Pipeline<S, SignalStrategy>, PipelineError> {
+        let strategy_cfg = strategy_cfg_of(&cfg);
+        let strategies = (0..sources.len())
+            .map(|_| SignalStrategy::new(strategy_cfg, zero_signal_model()))
+            .collect::<Vec<_>>();
+        Pipeline::with_strategies(cfg, sources, strategies)
+    }
+
+    /// Swap the signal model for every symbol (strategy + observability).
+    /// Startup-only: rebuilding resets per-symbol strategy feature state —
+    /// call before the first `poll_cycle`. Without an explicit model the
+    /// pipeline runs [`zero_signal_model`] (signal 0 → regime Flat → no
+    /// orders — a safe paper default). Defined on the [`SignalStrategy`]
+    /// pipeline only: a model swap needs a model-driven strategy.
+    pub fn set_model(&mut self, model: &RidgeModel) {
+        for runner in &mut self.runners {
+            runner.set_model(model.clone());
+        }
+    }
+}
+
+impl<S: EventSource, St: Strategy> Pipeline<S, St> {
+    /// Strategy-injected constructor — the general form of
+    /// [`Pipeline::with_sources`]: run `symbols` under caller-supplied
+    /// [`Strategy`] implementations, one per symbol in the same order
+    /// (e.g. [`NoOpStrategy`] for manual-path gates / dry runs where the
+    /// production strategy's requote cancels must not interfere).
+    /// `sources` must match `cfg.symbols` one-to-one **in order** (the
+    /// order defines the registry-id mapping); `strategies` must match
+    /// `sources`. Recorders open immediately; files are created lazily on
+    /// the first record.
+    pub fn with_strategies(
+        cfg: PipelineConfig,
+        sources: Vec<(String, S)>,
+        strategies: Vec<St>,
+    ) -> Result<Pipeline<S, St>, PipelineError> {
         validate_config(&cfg)?;
         if sources.len() != cfg.symbols.len() {
             return Err(PipelineError::Config(
@@ -887,22 +953,20 @@ impl<S: EventSource> Pipeline<S> {
                 ));
             }
         }
+        if strategies.len() != sources.len() {
+            return Err(PipelineError::Config(
+                "strategy count must match sources length",
+            ));
+        }
+        let strategy_cfg = strategy_cfg_of(&cfg);
         let mut runners = Vec::with_capacity(sources.len());
-        for (i, (name, source)) in sources.into_iter().enumerate() {
+        for (i, ((name, source), strategy)) in sources.into_iter().zip(strategies).enumerate() {
             let meta = symbol_meta(&name, i);
             let mut rec_cfg = RecorderConfig::new(cfg.data_dir.join(&name));
             rec_cfg.venue = VenueId::BYBIT.0;
             rec_cfg.symbol = meta.id;
             rec_cfg.max_file_bytes = cfg.max_file_bytes;
             let recorder = Recorder::open(rec_cfg).map_err(PipelineError::Io)?;
-            let strategy_cfg = StrategyConfig {
-                delta_raw: cfg.delta_raw,
-                position_cap_raw: cfg.position_cap_raw,
-                qty_per_quote_raw: cfg.qty_per_quote_raw,
-                signal_threshold_raw: cfg.signal_threshold_raw,
-                alpha: cfg.alpha,
-                ..StrategyConfig::default()
-            };
             let feat_cfg = FeatureConfig {
                 tick: Tick::from_raw(meta.tick_raw)
                     .map_err(|_| PipelineError::Config("instrument tick must be > 0"))?,
@@ -912,6 +976,7 @@ impl<S: EventSource> Pipeline<S> {
                 meta,
                 source,
                 recorder,
+                strategy,
                 strategy_cfg,
                 zero_signal_model(),
                 feat_cfg,
@@ -924,17 +989,6 @@ impl<S: EventSource> Pipeline<S> {
             started_at: Instant::now(),
             max_runtime: None,
         })
-    }
-
-    /// Swap the signal model for every symbol (strategy + observability).
-    /// Startup-only: rebuilding resets per-symbol strategy feature state —
-    /// call before the first `poll_cycle`. Without an explicit model the
-    /// pipeline runs [`zero_signal_model`] (signal 0 → regime Flat → no
-    /// orders — a safe paper default).
-    pub fn set_model(&mut self, model: &RidgeModel) {
-        for runner in &mut self.runners {
-            runner.set_model(model.clone());
-        }
     }
 
     /// Runtime budget for [`Pipeline::is_done`] (`None` = unbounded; the
@@ -1044,6 +1098,20 @@ impl<S: EventSource> Pipeline<S> {
             runner.recorder.close().map_err(PipelineError::Io)?;
         }
         Ok(self.stats)
+    }
+}
+
+/// The [`StrategyConfig`] every symbol runs under, built from
+/// [`PipelineConfig`] (identical across symbols; the defaults mirror
+/// `StrategyConfig::default()`).
+fn strategy_cfg_of(cfg: &PipelineConfig) -> StrategyConfig {
+    StrategyConfig {
+        delta_raw: cfg.delta_raw,
+        position_cap_raw: cfg.position_cap_raw,
+        qty_per_quote_raw: cfg.qty_per_quote_raw,
+        signal_threshold_raw: cfg.signal_threshold_raw,
+        alpha: cfg.alpha,
+        ..StrategyConfig::default()
     }
 }
 
@@ -1165,6 +1233,39 @@ mod tests {
         assert_eq!(m.weights.len(), 8);
         assert_eq!(m.col_mean.len(), 8);
         assert_eq!(m.col_std.len(), 8);
+    }
+
+    #[test]
+    fn noop_strategy_never_acts_on_any_event_shape() {
+        let book_ev = SimEvent::Book {
+            ts_local_ns: 1_000_000,
+            seq: 1,
+            snapshot: SnapshotKind::None,
+            updates: Vec::new(),
+        };
+        let trade_ev = SimEvent::Trade {
+            ts_local_ns: 1_001_000_000,
+            seq: 0,
+            price: Price::from_raw(47_684_000).unwrap(),
+            qty: Qty::from_raw(1_000).unwrap(),
+            aggressor: Some(Aggressor::Sell),
+        };
+        let book = OrderBook::new();
+        let mut noop = NoOpStrategy;
+        for ev in [&book_ev, &trade_ev] {
+            let ctx = EventCtx {
+                event: ev,
+                book: &book,
+                position_raw: 5_000,
+                open_orders: &[],
+                sim_time_ns: ev.ts_local_ns(),
+                next_order_id: 1,
+            };
+            assert!(
+                noop.on_event(&ctx).is_empty(),
+                "the NoOp harness never emits actions"
+            );
+        }
     }
 
     #[test]

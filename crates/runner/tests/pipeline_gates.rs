@@ -4,6 +4,12 @@
 //! [`FeedItem`] script through the exact production pipeline code
 //! ([`Pipeline::with_sources`]), so every run is deterministic and
 //! seconds-fast — no network, no threads, no wall-clock decisions.
+//!
+//! Manual-path gates run the [`NoOpStrategy`] stage instead
+//! ([`Pipeline::with_strategies`]): the production `SignalStrategy`
+//! reconciles resting orders against its current regime every book event
+//! and cancels *all* of them in Flat — which would erase the manual
+//! orders under test before their in-stream fills.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -15,7 +21,7 @@ use dte_core::events::{
 };
 use dte_core::fixed::{Price, Qty};
 use dte_runner::pipeline::{
-    Pipeline, PipelineConfig, PipelineError, RunMode, ScriptedSource, STOP_FILE_NAME,
+    NoOpStrategy, Pipeline, PipelineConfig, PipelineError, RunMode, ScriptedSource, STOP_FILE_NAME,
 };
 use dte_venue::{DisconnectReason, FeedItem};
 
@@ -104,7 +110,8 @@ fn biased_model() -> RidgeModel {
 }
 
 /// Paper config for one symbol; `qty_per_quote_raw = 0` keeps the
-/// strategy silent so gate tests isolate the manual path.
+/// default quoting stage silent so gate tests isolate the manual path
+/// (manual-path tests additionally run the [`NoOpStrategy`] stage).
 fn cfg_for(dir: &Path, max_drawdown_pct: f64, qty_per_quote_raw: i64) -> PipelineConfig {
     PipelineConfig {
         data_dir: dir.to_path_buf(),
@@ -180,40 +187,53 @@ fn pipeline_paper_cycle() {
 
 /// Gate 2: risk_blocks_at_cap — with the position at the cap, the
 /// first-line gate ([`dte_risk::check_place`]) blocks the next buy: counted
-/// in `risk_blocks`, no order reaches the ledger.
+/// in `risk_blocks`, no order reaches the ledger. The manual orders are
+/// placed **in-stream** (before the fill cycle) under the [`NoOpStrategy`]
+/// stage, so they survive the book-only events between placement and fill —
+/// the production quoting stage would cancel them (Flat regime).
 #[test]
-#[ignore = "TODO(II.4-integration): manual order tests need NoOp strategy (SignalStrategy
-cancels manual orders in Flat regime); split into manual-path vs strategy-path tests"]
 fn risk_blocks_at_cap() {
     let dir = temp_root("risk-cap");
     let items = vec![
         book_item(1_000, 1, &BIDS, &ASKS),
-        trade_item(1_010, 47_684_000, 5_000),
+        // Book-only events after the placements: the resting manual orders
+        // must survive them untouched (a cancel here would erase the fills).
+        book_item(1_010, 2, &BIDS, &ASKS),
+        book_item(1_020, 3, &BIDS, &ASKS),
+        // One trade per manual order, FIFO: each fills exactly one resting
+        // bid 5000/5000 at the order price.
         trade_item(1_030, 47_684_000, 5_000),
         trade_item(1_050, 47_684_000, 5_000),
         trade_item(1_070, 47_684_000, 5_000),
+        trade_item(1_090, 47_684_000, 5_000),
     ];
-    let mut pipe = Pipeline::with_sources(
-        cfg_for(&dir, 1e9, 0), // qty_per_quote 0: strategy silent, manual path only
+    let mut pipe = Pipeline::with_strategies(
+        cfg_for(&dir, 1e9, 0), // kill gate off; NoOp stage: manual path only
         vec![scripted(items)],
+        vec![NoOpStrategy],
     )
     .expect("pipeline");
-    pipe.poll_cycle().expect("seed book");
 
-    // Build the position to the cap: 4 × 5_000 manual buys, each filled by
-    // one scripted trade at the order price.
+    // Build the position to the cap: 4 × 5_000 manual buys placed
+    // in-stream, each filled by one scripted trade at the order price.
     for i in 0..4u64 {
         let id = pipe
             .place_manual("BTCUSDT", &format!("m{i}"), Side::Bid, 47_684_000, 5_000)
             .expect("manual place within limits");
         assert_eq!(id, i + 1, "ledger ids are monotone");
-        pipe.poll_cycle().expect("fill cycle");
-        assert_eq!(
-            pipe.position_raw("BTCUSDT"),
-            Some(5_000 * (i as i64 + 1)),
-            "paper fill applied"
-        );
     }
+    pipe.poll_cycle().expect("fill cycle");
+    assert_eq!(
+        pipe.position_raw("BTCUSDT"),
+        Some(20_000),
+        "4 in-stream manual fills survived the book-only events and applied"
+    );
+
+    let stats = pipe.stats();
+    assert_eq!(stats.orders_placed, 4);
+    assert_eq!(stats.orders_rejected, 0);
+    assert_eq!(stats.risk_blocks, 0);
+    assert_eq!(stats.oms_errors, 0);
 
     // At the cap: the 5th buy would take |pos| to 25_000 > 20_000 → blocked.
     let blocked = pipe.place_manual("BTCUSDT", "m4", Side::Bid, 47_684_000, 5_000);
@@ -222,11 +242,8 @@ fn risk_blocks_at_cap() {
         "expected a risk block, got {blocked:?}"
     );
 
-    let stats = pipe.stats();
-    assert_eq!(stats.orders_placed, 4);
-    assert_eq!(stats.risk_blocks, 1, "the blocked order is counted");
-    assert_eq!(stats.oms_errors, 0);
-    assert_eq!(stats.orders_rejected, 0);
+    assert_eq!(pipe.stats().risk_blocks, 1, "the blocked order is counted");
+    assert_eq!(pipe.stats().orders_placed, 4, "no order reached the ledger");
     assert_eq!(pipe.position_raw("BTCUSDT"), Some(20_000));
     // Reducing flow is never blocked (a risk gate must not block de-risking).
     assert!(pipe
@@ -369,49 +386,50 @@ fn determinism_smoke() {
 /// mid) below the kill threshold triggers the idempotent kill switch —
 /// resting orders are cancelled and further placements are blocked
 /// (`risk_blocks` grows). Measured in event time, hence deterministic.
+/// The drawdown is built **in-stream**: a manual bid ([`NoOpStrategy`]
+/// stage, so nothing cancels it) rests through a book event, fills on an
+/// aggressive sell inside the same stream, and the crash book then marks
+/// the long position far below the equity peak.
 #[test]
-#[ignore = "TODO(II.4-integration): kill switch needs in-stream manual order + regime
-stabilization — the current test places a manual buy after all events are
-consumed, so it never fills; needs a two-phase source or a non-canceling
-strategy (see strategy_design.md S1 Shield regime)"]
 fn kill_switch_blocks_after_drawdown() {
     let dir = temp_root("kill");
-
-    // Biased model: weight 1.0 on imbalance_l1 (feature index 4), rest 0.
-    // imbalance_l1 > threshold_raw / alpha → directional bid → fills on
-    // aggressive sells → crash drops mid → equity drawdown → kill fires.
-    let mut model = dte_alpha::lin::RidgeModel {
-        weights: vec![0.0; 8],
-        intercept: 0.0,
-        col_mean: vec![0.0; 8],
-        col_std: vec![1.0; 8],
-        kind: dte_alpha::lin::ModelKind::Ridge,
-    };
-    model.weights[4] = 1.0; // imbalance_l1
-
     let items = vec![
-        // Bid-heavy book: imbalance_l1 ≈ +1 → signal_raw > threshold
+        // Seed book: mid 47_684_100.
         book_item(1_000, 1, &[(47_684_000, 30_000)], &[(47_684_200, 1_000)]),
-        // Sell trade at our bid price → fills the resting bid →
-        // position becomes long → the next (crash) event creates
-        // unrealized loss → equity drawdown → kill switch fires.
-        trade_item(1_005, 47_684_000, 30_000),
-        // Crash: mid drops to ~40_000_000, position is long 5_000 →
-        // unrealized loss → equity drawdown exceeds 2% → kill fires.
-        book_item(1_010, 3, &[(40_000_000, 30_000)], &[(40_000_100, 1_000)]),
+        // The manual bid rests through this book event...
+        book_item(1_005, 2, &[(47_684_000, 30_000)], &[(47_684_200, 1_000)]),
+        // ...then the sell trade at its price fills it in-stream →
+        // long 5_000 @ 47_684_000; equity peaks at +100·5_000.
+        trade_item(1_010, 47_684_000, 30_000),
+        // Crash: mid 40_000_050 (−16%) → unrealized ≈ −7_684·5_000 →
+        // drawdown ≫ 2% of the peak → kill fires on this event.
+        book_item(1_015, 3, &[(40_000_000, 30_000)], &[(40_000_100, 1_000)]),
+        // Post-kill event: the latch is idempotent (reason/time frozen).
+        book_item(1_020, 4, &[(40_000_000, 30_000)], &[(40_000_100, 1_000)]),
     ];
-
-    let mut pipe = Pipeline::with_sources(
-        cfg_for(&dir, 2.0, 0), // contract kill threshold 2%
+    let mut pipe = Pipeline::with_strategies(
+        cfg_for(&dir, 2.0, 0), // contract kill threshold 2%; NoOp stage
         vec![scripted(items)],
+        vec![NoOpStrategy],
     )
     .expect("pipeline");
-    pipe.set_model(&model);
 
-    // One poll_cycle processes both events: quote + crash. The kill
-    // switch fires on the crash because the position rides the drop.
+    // In-stream manual order: placed before the cycle, filled by the
+    // trade inside the same event stream (not after it).
+    let id = pipe
+        .place_manual("BTCUSDT", "k1", Side::Bid, 47_684_000, 5_000)
+        .expect("manual place within limits");
+    assert_eq!(id, 1, "first ledger id");
+
+    // One poll_cycle processes the whole script: rest → fill → crash →
+    // kill. The switch fires on the crash because the position rides it.
     pipe.poll_cycle().expect("process cycle");
 
+    assert_eq!(
+        pipe.position_raw("BTCUSDT"),
+        Some(5_000),
+        "the in-stream manual fill landed before the kill"
+    );
     assert_eq!(
         pipe.is_killed("BTCUSDT"),
         Some(true),
@@ -423,11 +441,17 @@ fn kill_switch_blocks_after_drawdown() {
             .contains("drawdown"),
         "reason must name the drawdown"
     );
+    assert_eq!(pipe.stats().orders_placed, 1);
 
+    // Post-kill placements are blocked by the kill gate and counted.
     let blocked = pipe.place_manual("BTCUSDT", "k2", Side::Bid, 40_000_000, 1_000);
-    assert!(matches!(blocked, Err(PipelineError::RiskBlocked(_))));
     assert!(
-        pipe.stats().risk_blocks >= 1,
+        matches!(blocked, Err(PipelineError::RiskBlocked(_))),
+        "expected a kill block, got {blocked:?}"
+    );
+    assert_eq!(
+        pipe.stats().risk_blocks,
+        1,
         "post-kill placements are counted blocks"
     );
 

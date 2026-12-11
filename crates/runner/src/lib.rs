@@ -36,6 +36,6 @@
 pub mod pipeline;
 
 pub use pipeline::{
-    load_model_file, zero_signal_model, Pipeline, PipelineConfig, PipelineError, PipelineStats,
-    RunMode, ScriptedSource, STOP_FILE_NAME,
+    load_model_file, zero_signal_model, NoOpStrategy, Pipeline, PipelineConfig, PipelineError,
+    PipelineStats, RunMode, ScriptedSource, STOP_FILE_NAME,
 };
