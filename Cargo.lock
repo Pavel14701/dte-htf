@@ -509,6 +509,7 @@ dependencies = [
  "dte-core",
  "dte-pricing",
  "dte-recfmt",
+ "dte-risk",
  "dte-venue",
  "proptest",
 ]

@@ -18,6 +18,10 @@ dte-backtester = { path = "../backtester" }
 
 [dev-dependencies]
 dte-venue = { path = "../venue" }
+# Stress-gate harness (Этап III.3.3): wires the prod-like strategy through
+# the dte-risk contour (kill switch, order-path limits) on the S.2
+# scenario generators. Workspace-internal path dependency only.
+dte-risk = { path = "../risk" }
 criterion.workspace = true
 # proptest is already a workspace dependency (dte-core / dte-pricing gates
 # use it); the S6 gate table pins the `stp_never_crosses` invariant.
