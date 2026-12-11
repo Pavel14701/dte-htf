@@ -31,7 +31,7 @@
 
 **Context:** план II.2.7–II.2.9: «если шаг 1 (Ridge) не даёт стабильного плюса — шаги 3–9 не спасут». Данных < 30 дней — гейты высшей лиги формально не открыты.
 
-**Decision:** в прод-контуре только Ridge/ElasticNet/Huber/Logistic (быстрый контур, zero-alloc инференс). Медленный контур (EBM/LightGBM→Rust), RLS/Kalman, Hawkes, S4/Mamba, offline RL — отложены за флагами с их план-гейтами (30+ дней данных, residual analysis, shadow ≥ 2 недель). Онлайн-RL запрещён (план v3.0).
+**Decision:** в прод-контуре только **Ridge** (closed-form, prod-конфиг α2) + **ElasticNet** (coordinate descent, отбор фичей) — быстрый контур. **Huber/Logistic (шаг 2 плана) не реализованы** — ближайший кандидат при продолжении ML-линии. Медленный контур (EBM/LightGBM→Rust), RLS/Kalman, Hawkes, S4/Mamba, offline RL — отложены за флагами с их план-гейтами (30+ дней данных, residual analysis, shadow ≥ 2 недель). Онлайн-RL запрещён (план v3.0).
 
 **Consequences:** train-serve skew minimized (одна модель, closed-form веса, JSON без Python-рантайма); PBO честный требует 5–10 конфигов (закрывается свипом по архиву). Активация каждого флага = новая ADR-запись.
 

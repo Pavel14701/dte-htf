@@ -89,7 +89,7 @@
 | II.1 Симулятор (`dte-backtester`) | распределения латентности, queue model (Q_ahead/Q_behind), adverse selection, own-fills loop, replay determinism, zero-alloc гейт | ✅ 20 тестов |
 | II.2.2 Фичи (`dte-alpha`) | multi-level decay imbalance, OFI (определение Cont–Kukanov–Stoikov зафиксировано), VPIN; known-answer тесты | ✅ |
 | II.2.3 Валидация | Purged WF (эмбарго ≥ max(lookback, horizon)), Deflated Sharpe, bootstrap p-value, PBO | ✅ механика; PBO см. оговорки |
-| II.2.4 Быстрый контур | Ridge / ElasticNet / Huber / Logistic, zero-alloc инференс (counting allocator) | ✅ инференс; SIMD-специфика — хвост |
+| II.2.4 Быстрый контур | **Ridge** (closed-form `ridge_solve`, стандартизация в модели — skew невозможен, hand-rolled JSON to/from) + **ElasticNet** (coordinate descent, sklearn-совместимый блок) — 2 модели. **Huber / Logistic НЕ реализованы** (плановый шаг 2, PR №6); zero-alloc инференс alpha не гейтится counting-аллокатором (в отличие от book/apply — там гейт есть) | 🔶 шаг 1 ✅ (гейт PASS на Ridge); шаг 2 ⏳ |
 | II.3 Pricing (`dte-pricing`) | multi-level Microprice (bounded, proptest), signal fusion (inverse-variance), GLFT (монотонность, q_max cap, стабильность 0.823), adverse-поправка, P(Fill) queue-aware | ✅ 30 тестов |
 | II.4 Strategy (`dte-strategy`) | state machine Flat→Quote→Shield→Flatten с гистерезисом, direction-aware MM, mark-out feedback, STP awareness, sizing cap, min requote interval | ✅ 22 теста |
 | II.5 Evaluation | per-regime breakdown, capacity curve, max DD, bootstrap significance | ✅ |
