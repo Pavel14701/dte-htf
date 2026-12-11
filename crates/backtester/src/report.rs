@@ -5,11 +5,12 @@
 //! * money accumulators (`realized_pnl_raw`, `fees_total_raw`,
 //!   `funding_total_raw`) are **i128 notional_raw** = 1e-10 quote units;
 //! * the equity curve is kept in the **x2 mid domain**
-//!   (`equity_x2 = 2·realized − 2·fees − 2·funding + pos·mid_x2 −
-//!   open_cost_x2`) so a half-tick mid never loses information; it is
+//!   (`equity_x2 = realized_x2 − 2·fees − 2·funding + pos·mid_x2 −
+//!   open_cost_x2`; `realized_x2` is already doubled, fees/funding are
+//!   x1-raw) so a half-tick mid never loses information; it is
 //!   halved only at display time;
 //! * [`sharpe_x1000`] is the ONLY float computation in the crate — returns
-//!   are `f64` ratios of integer equity samples, mean/std are `f64`, the
+//!   are `f64` diffs of integer equity samples, mean/std are `f64`, the
 //!   result is rounded to `sharpe · 1000` as `i64`. This boundary is
 //!   deliberate: statistics over returns do not need exactness, money does.
 
@@ -88,8 +89,9 @@ pub struct SimReport {
     pub final_position_raw: i64,
     /// Equity samples `(sim_time_ns, equity_x2)` on the epoch-aligned
     /// `return_interval_ms` grid plus one final sample at the last event.
-    /// `equity_x2 = 2·(realized − fees − funding) + unrealized_x2` — the
-    /// x2 mid domain (halve for quote units).
+    /// `equity_x2 = realized_x2 − 2·(fees + funding) + unrealized_x2` —
+    /// the x2 mid domain (`realized_x2` already doubled; fees/funding are
+    /// x1 raw; halve for quote units).
     pub equity_curve: Vec<(i64, i128)>,
     /// Annualized Sharpe × 1000 (rounded). Formula and float boundary:
     /// [`sharpe_x1000`]. 0 when there are fewer than two returns or the
@@ -144,10 +146,13 @@ const MS_PER_YEAR: f64 = 365.0 * 24.0 * 3_600.0 * 1_000.0; // 31_536_000_000
 ///
 /// 1. Sample equity on the `return_interval_ms` grid (see
 ///    `SimReport::equity_curve`).
-/// 2. Per-interval simple returns `r_i = (E_i − E_{i−1}) / E_{i−1}` — this
-///    is the only `f64` arithmetic in the crate. Samples with a
-///    non-positive base (`E_{i−1} <= 0`) are skipped: the return of a
-///    zero/negative equity base is undefined, not zero.
+/// 2. Per-interval returns are **absolute PnL diffs** `r_i = E_i − E_{i−1}`
+///    (raw quote units → `f64`), NOT relative returns `(E_i −
+///    E_{i−1}) / E_{i−1}`. This is the only `f64` arithmetic in the crate.
+///    The absolute convention is deliberate: relative returns explode on a
+///    tiny equity base — a +$0.01 change on a $0.01 base is a +100%
+///    "return" that poisons the std (the start of a run, where fees dip
+///    equity near/below zero, is exactly where this bites).
 /// 3. `sharpe = mean(r) / std(r) · sqrt(periods_per_year)` with
 ///    `periods_per_year = 31_536_000_000 / return_interval_ms`
 ///    (365·24·3600·1000 ms per year), `std` = sample standard deviation

@@ -349,8 +349,19 @@ impl Simulator {
                 }
             }
         }
-        // old > 0 && new > 0: level size changed, no priority information —
-        // keep q_ahead (documented v0 rule; see README).
+        // old > 0 && new > 0 (decrease): mass cancels of OTHER participants
+        // shrank the level without a trade — volume we rest behind has
+        // vanished, so clamp our q_ahead to the new level size (FIFO among
+        // our own orders is preserved: each is clamped independently).
+        // old > 0 && new > 0 && new >= old (increase): no priority
+        // information — late joiners go to the back, keep q_ahead.
+        if old_q > new_q {
+            for o in &mut self.resting {
+                if o.side == side && o.price_raw == price_raw && o.q_ahead > new_q {
+                    o.q_ahead = new_q;
+                }
+            }
+        }
     }
 
     /// FIFO queue depletion by a public trade. `Aggressor::Buy` depletes
@@ -762,12 +773,13 @@ impl Simulator {
     }
 
     /// Current equity, x2 mid domain:
-    /// `2·realized − 2·fees − 2·funding + pos·mid_x2 − open_cost_x2`.
-    /// A missing mark contributes no unrealized PnL (never fabricated).
+    /// `realized_x2 − 2·fees − 2·funding + pos·mid_x2 − open_cost_x2`.
+    /// `realized_x2` is already stored in the x2 domain (`economics.rs`),
+    /// so only the x1-raw fee/funding accumulators are doubled here. A
+    /// missing mark contributes no unrealized PnL (never fabricated).
     fn equity_x2(&self) -> i128 {
         let unrealized = self.acct.unrealized_x2(self.last_mid_x2);
-        2 * self.acct.realized_x2 - 2 * self.fees_total_raw - 2 * self.funding_total_raw
-            + unrealized
+        self.acct.realized_x2 - 2 * self.fees_total_raw - 2 * self.funding_total_raw + unrealized
     }
 
     /// Push grid samples for all grid points `<= sim_time` (a step

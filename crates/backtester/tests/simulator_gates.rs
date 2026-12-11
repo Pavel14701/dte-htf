@@ -971,6 +971,161 @@ fn rate_limit_rejects() {
 }
 
 // ---------------------------------------------------------------------------
+// Gate 14: equity continuity through open+close — the close sample must
+// move by exactly the realized PnL − close fee − released unrealized
+// (regression: `realized_x2` was doubled AGAIN in `equity_x2`, adding a
+// phantom +realized jump every time a position closed).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn equity_continuity_through_open_close() {
+    // 1 ms return grid (T0 is epoch-aligned) so every event lands on a
+    // grid sample: open fill, flat mark, close fill are each sampled.
+    let cfg = SimConfig {
+        return_interval_ms: 1,
+        ..fixed_latency(0)
+    };
+    let mut sc = SyntheticScenario::new();
+    // e1: full book; mid = (1000 + 1100) / 2 → mid_x2 = 2100.
+    sc.push_book(
+        T0,
+        1,
+        SnapshotKind::None,
+        vec![bid(1000, 10), ask(1100, 10)],
+    );
+    // e2: our resting bid (placed on e1) joins behind the venue 10.
+    sc.push_book(T0 + MS, 2, SnapshotKind::None, vec![bid(1000, 10)]);
+    // e3: sell print 30 → eats 10 foreign, fills 20 of ours @ 1000 (long 20).
+    sc.push_trade(T0 + 2 * MS, 3, 1000, 30, Some(Aggressor::Sell));
+    // e4: our ask (placed on e3) rests behind the venue ask 10 @ 1100.
+    sc.push_book(T0 + 3 * MS, 4, SnapshotKind::None, vec![ask(1100, 10)]);
+    // e5: buy print 35 → eats 10 foreign, closes our 20 @ 1100 (flat).
+    sc.push_trade(T0 + 4 * MS, 5, 1100, 35, Some(Aggressor::Buy));
+
+    let script = vec![
+        vec![Action::PlaceLimit {
+            side: Side::Bid,
+            price_raw: 1000,
+            qty_raw: 100,
+            post_only: true,
+        }],
+        Vec::new(),
+        vec![Action::PlaceLimit {
+            side: Side::Ask,
+            price_raw: 1100,
+            qty_raw: 20,
+            post_only: true,
+        }],
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut strat = Scripted::new(script);
+    let report = run_synthetic(sc, &mut strat, &cfg).expect("run");
+
+    // The engine did open and close the round trip.
+    assert_eq!(report.fills.len(), 2);
+    assert_eq!(report.final_position_raw, 0);
+    // Exact fees: |1000·20|·2/10_000 = 4 and |1100·20|·2/10_000 = 4 (the
+    // 4.4 quotient rounds DOWN half-up; only ≥ 0.5 rounds up).
+    assert_eq!(report.fees_total_raw, 8);
+    // Realized (x2): 2·(1100·20 − 1000·20) = 4_000 → 2_000 raw halved.
+    assert_eq!(report.realized_pnl_raw, 2_000);
+    let realized_x2 = 4_000i128;
+
+    // The full equity curve, computed from first principles here:
+    //   equity_x2 = realized_x2 − 2·fees + (pos·mid_x2 − open_cost_x2)
+    // * e2 sample: nothing filled yet → 0 − 0 + 0 = 0.
+    // * e3 sample: long 20 @ 1000 (open_cost_x2 40_000), mid_x2 2100 →
+    //   unrealized 20·2100 − 40_000 = 2_000; fees 4 → 0 − 8 + 2_000 = 1_992.
+    // * e4 sample: unchanged economics (order resting) → 1_992.
+    // * e5 sample: flat; realized 4_000, fees 8, unrealized 0
+    //   → 4_000 − 16 + 0 = 3_984.
+    let t = |k: i64| T0 + k * MS;
+    let expected: Vec<(i64, i128)> = vec![(t(1), 0), (t(2), 1_992), (t(3), 1_992), (t(4), 3_984)];
+    assert_eq!(report.equity_curve, expected, "equity curve exact identity");
+
+    // The close step moves by EXACTLY realized − 2·close_fee − the
+    // unrealized it releases (4_000 − 8 − 2_000 = 1_992) — no phantom
+    // +realized jump (the bug doubled the step to 7_984 − 1_992).
+    let open_step = expected[2].1 - expected[1].1;
+    let close_step = expected[3].1 - expected[2].1;
+    let close_fee = report.fills[1].fee_raw_quote;
+    let released_unrealized_x2 = 20 * 2100 - 2 * 1000 * 20; // 2_000
+    assert_eq!(
+        close_step,
+        realized_x2 - 2 * close_fee - released_unrealized_x2
+    );
+    // The holding step (e3 → e4, no fills in between) moves only with the
+    // mid — flat here by construction.
+    assert_eq!(open_step, 0);
+
+    // Flat + no funding ⇒ final equity must reconcile with the report's
+    // own scalar accumulators: equity_x2 = 2·(realized_raw − fees_raw).
+    assert_eq!(
+        report.equity_curve.last().expect("final sample").1,
+        2 * (report.realized_pnl_raw - report.fees_total_raw - report.funding_total_raw)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gate 15: partial level decrease clamps our q_ahead — mass cancels of
+// OTHER participants shrink the level without a trade; an order resting
+// behind volume that vanished must not stay stuck behind it (regression:
+// q_ahead was kept on `old > 0 → new > 0`).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn partial_level_decrease_clamps_q_ahead() {
+    let mut sc = SyntheticScenario::new();
+    // Venue bid level @1000 = 60; our order joins behind all of it.
+    sc.push_book(
+        T0,
+        1,
+        SnapshotKind::None,
+        vec![bid(1000, 60), ask(1100, 10)],
+    );
+    sc.push_book(T0 + MS, 2, SnapshotKind::None, vec![bid(1000, 60)]);
+    // Partial decrease 60 → 40 with NO trade: other participants cancelled.
+    // Our q_ahead (60) must clamp to the new level size (40).
+    sc.push_book(T0 + 2 * MS, 3, SnapshotKind::None, vec![bid(1000, 40)]);
+    // Aggressor pass of 50 at our price: 40 queue lots burn first, the
+    // remaining 10 reach us — exactly min(50 − q_ahead, remaining).
+    sc.push_trade(T0 + 3 * MS, 4, 1000, 50, Some(Aggressor::Sell));
+
+    let script = vec![
+        vec![Action::PlaceLimit {
+            side: Side::Bid,
+            price_raw: 1000,
+            qty_raw: 100,
+            post_only: true,
+        }],
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    ];
+    let mut strat = Scripted::new(script);
+    let report = run_synthetic(sc, &mut strat, &fixed_latency(0)).expect("run");
+
+    // Resting behind the full 60 (rule 3).
+    assert_eq!(strat.open_orders_seen[1][0].q_ahead, 60);
+    // After the shrink the strategy sees the clamped position.
+    assert_eq!(
+        strat.open_orders_seen[2][0].q_ahead, 40,
+        "q_ahead must clamp to the shrunk level size"
+    );
+    // The pass fills exactly 50 − 40 = 10 of us, with q_ahead_at_fill 40.
+    assert_eq!(report.fills.len(), 1);
+    assert_eq!(
+        (
+            report.fills[0].order_id,
+            report.fills[0].qty_raw,
+            report.fills[0].q_ahead_at_fill
+        ),
+        (1, 10, 40)
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Gate 13: Sharpe known answers.
 // ---------------------------------------------------------------------------
 

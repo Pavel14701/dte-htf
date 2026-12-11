@@ -1,6 +1,7 @@
-//! Gates — VaR-lite (Этап III.3.3): known-answer percentile and the
-//! CVaR ≥ VaR invariant. All answer values are dyadic fractions
-//! (k/2ⁿ) so the f64 assertions are exact, not approximate.
+//! Gates — VaR-lite (Этап III.3.3): known-answer percentile, the
+//! CVaR ≥ VaR invariant, and the bounded-window eviction contract. All
+//! answer values are dyadic fractions (k/2ⁿ) so the f64 assertions are
+//! exact, not approximate.
 
 use dte_risk::VaRlite;
 
@@ -73,6 +74,58 @@ fn var_known_answer() {
     }
     assert_eq!(flat.var(), 0.0);
     assert_eq!(flat.cvar(), 0.0);
+}
+
+/// Gate: the window is bounded — pushing past `max_samples` evicts the
+/// OLDEST return (FIFO), `len` never exceeds the cap, and VaR/CVaR are
+/// computed on the retained window only (an evicted outlier stops
+/// influencing the tail).
+#[test]
+fn window_eviction_keeps_latest_n() {
+    // Small window so every eviction is observable via known answers.
+    let mut v = VaRlite::with_max_samples(0.95, 4);
+    assert_eq!(v.max_samples(), 4);
+
+    // Fill the window: [0.5, −0.5, 0.25, −0.25]. Worst = −0.5, α = 0.05,
+    // k = ⌈0.2⌉ = 1 → VaR = 0.5.
+    for r in [0.5, -0.5, 0.25, -0.25] {
+        v.push_return(r);
+    }
+    assert_eq!(v.len(), 4);
+    assert_eq!(v.var(), 0.5);
+
+    // One more return evicts the OLDEST (0.5), not the worst (−0.5):
+    // window = [−0.5, 0.25, −0.25, 0.1] → VaR still 0.5.
+    v.push_return(0.1);
+    assert_eq!(v.len(), 4, "len is capped at max_samples");
+    assert_eq!(v.var(), 0.5, "the evicted 0.5 was not the tail driver");
+
+    // Next push evicts −0.5: window = [0.25, −0.25, 0.1, 0.2] → the
+    // evicted outlier must STOP driving VaR/CVaR (worst now −0.25).
+    v.push_return(0.2);
+    assert_eq!(v.len(), 4);
+    assert_eq!(v.var(), 0.25, "evicted −0.5 must not influence the tail");
+    // CVaR: only −0.25 is at or below the quantile → 0.25.
+    assert_eq!(v.cvar(), 0.25);
+
+    // FIFO eviction order pinned exactly: push 1..=8 through a window of
+    // 4 → the retained window is {5, 6, 7, 8}. At c = 0.5: k = ⌈0.5·4⌉ = 2
+    // → 2nd smallest = 6 → VaR = −6 (a negative VaR = the probed tail is
+    // a gain). Any other eviction order (e.g. evicting the min/max)
+    // yields a different 2nd smallest.
+    let mut fifo = VaRlite::with_max_samples(0.5, 4);
+    for r in 1..=8 {
+        fifo.push_return(r as f64);
+    }
+    assert_eq!(fifo.len(), 4);
+    assert_eq!(fifo.var(), -6.0, "window must hold the LATEST 4 returns");
+
+    // Degenerate window 0: nothing is stored, no risk number fabricated.
+    let mut zero = VaRlite::with_max_samples(0.95, 0);
+    zero.push_return(-0.5);
+    assert_eq!(zero.len(), 0);
+    assert_eq!(zero.var(), 0.0);
+    assert_eq!(zero.cvar(), 0.0);
 }
 
 /// Gate: CVaR ≥ VaR holds for every (series, confidence) probed — the

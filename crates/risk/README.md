@@ -93,8 +93,12 @@ with an O(n) monotonic-deque sliding minimum; `VelocityKilled` /
 
 ## VaR / CVaR formulas
 
-With `n` stored per-interval returns sorted ascending, tail mass
-`α = 1 − confidence`, nearest-rank index `k = min(max(⌈α·n⌉, 1), n)`:
+With `n` stored per-interval returns sorted ascending (a **bounded
+window**: only the latest `max_samples` returns are kept — default
+86 400 = one day of per-second samples; the oldest is evicted FIFO once
+full, so 24/7 operation never grows memory or dilutes the tail with
+stale regimes), tail mass `α = 1 − confidence`, nearest-rank index
+`k = min(max(⌈α·n⌉, 1), n)`:
 
 ```
 VaR  = − q_k                       q_k = k-th smallest return
@@ -107,8 +111,10 @@ CVaR = − mean({ r : r ≤ q_k })     expected shortfall, ties included
 * non-finite returns pushed in are ignored (never poison the
   percentile); an invalid confidence (outside (0,1), NaN) makes both
   return `0.0` — no risk number is fabricated from a broken config;
-* storage keeps an insertion-order series plus a sorted cache: push is
-  O(n) (binary search + memmove), `var()`/`cvar()` are O(tail).
+* storage keeps an insertion-order window (`VecDeque` ring, oldest
+  evicted at the cap) plus a sorted cache: push is O(n) (binary search +
+  memmove, plus one memmove removal on eviction), `var()`/`cvar()` are
+  O(tail); memory is O(max_samples), never unbounded.
 
 ## Correlation stress
 

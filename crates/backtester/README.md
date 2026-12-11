@@ -83,7 +83,7 @@ measures the real number anyway.
 | 6 | `Trade` with `aggressor = None` | depletes **nothing** — the side that was hit is unknowable; inventing one would fabricate fills |
 | 7 | Level deleted (`Set(0)` / `Add` → 0) at our price while we rest | `q_ahead = 0` — we are front of the empty level |
 | 8 | Level re-created (was absent, new venue qty `> 0` at our price) | **priority reset**: `q_ahead = new venue qty + prefix of our earlier same-price remaining` (FIFO among our orders preserved) |
-| 9 | Level size changed (`old > 0 → new > 0`) | `q_ahead` unchanged — a partial-size change carries no priority information (v0 rule) |
+| 9 | Level size changed (`old > 0 → new > 0`) | decrease (`new < old`): **clamp** `q_ahead = min(q_ahead, new)` — mass cancels of other participants removed volume we rested behind, FIFO among our own orders preserved; increase: `q_ahead` unchanged (late joiners go to the back) |
 | 10 | Snapshot (`Replace`/`Incremental`) clears the book | all resting `q_ahead = 0`, then rule 8 re-assigns on each re-created level |
 | 11 | `Cancel{ id }` materializes, beats a queued place (enqueued earlier, materializes later) | the place is pre-cancelled — counted in `cancelled`, never rests |
 | 12 | `Cancel{ id }` materializes, order resting | removed → `cancelled` |
@@ -132,7 +132,9 @@ no global mutable RNG, no OS entropy, no wall clock:
 * Position/PnL: average-cost accounting in the **x2 mid domain**
   (`2 · price · qty`) so equity marks against `mid_x2_raw` without ever
   losing a half-tick:
-  `equity_x2 = 2·realized − 2·fees − 2·funding + position·mid_x2 − open_cost_x2`.
+  `equity_x2 = realized_x2 − 2·fees − 2·funding + position·mid_x2 − open_cost_x2`
+  (`realized_x2` is already stored doubled; fees/funding are x1 raw and
+  are doubled here).
   Reducing fills attribute cost proportionally (`open_cost_x2 · closed /
   |position|`, truncating in `i128`, per-fill error < 2 raw notional units
   per closed unit); a position flip re-seeds the cost basis exactly.
@@ -140,7 +142,10 @@ no global mutable RNG, no OS entropy, no wall clock:
   (truncating). A missing mid (one-sided book) contributes no unrealized
   PnL — never fabricated.
 * Sharpe — the **only float boundary in the crate**: per-interval returns
-  `r_i = (E_i − E_{i−1}) / E_{i−1}` as `f64` (bases `<= 0` skipped),
+  are **absolute PnL diffs** `r_i = E_i − E_{i−1}` as `f64` (raw quote
+  units; deliberately NOT relative `(ΔE)/E_{i−1}` — relative returns
+  explode on a tiny equity base, e.g. +$0.01 on a $0.01 base reads as
+  +100% and poisons the std),
   `sharpe = mean(r) / std(r) · sqrt(periods_per_year)` with
   `periods_per_year = 31_536_000_000 / return_interval_ms` (365·24·3600·1000
   ms/year), sample std (n−1). `std == 0` (constant equity, incl.

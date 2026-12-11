@@ -14,7 +14,8 @@
 //!   from peak + drawdown velocity, "-2% за 30 секунд → стоп"),
 //!   resettable for the weekly fire drill;
 //! * [`var`] — VaR-lite: historical VaR / CVaR (expected shortfall) on a
-//!   rolling per-interval return series;
+//!   bounded rolling window of per-interval returns (latest
+//!   `max_samples`, default one day of per-second samples);
 //! * [`exposure`] — cross-venue notional/order tracker (`BTreeMap`,
 //!   sorted iteration ⇒ deterministic reports);
 //! * [`stress`] — correlation stress: net vs gross (ρ → 1) notional and
@@ -38,6 +39,7 @@
 //! `position_limit_blocks_at_cap`, `notional_limit_works`,
 //! `drawdown_kill_at_threshold`, `drawdown_velocity_kill`,
 //! `kill_switch_reset`, `var_known_answer`, `cvar_always_ge_var`,
+//! `window_eviction_keeps_latest_n`,
 //! `exposure_tracks_multiple_venues`, `limit_check_proptest`.
 //! Full-depth proptest run: `DTE_PROPTEST_CASES=100000 cargo test -p
 //! dte-risk`. See `README.md` for the limits table, formulas and runner
