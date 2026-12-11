@@ -80,3 +80,72 @@
 
 **Итог PR №3 (3a + 3b + 3c, 2026-12-08): Этап I закрыт по существу.** Два живых venue-адаптера (Bybit 3a, OKX 3b) пишут PROD-данные прямо сейчас (24h-запись идёт). Гейт 13b: harness работает, chain на testnet- и PROD-архивах живой; формальное закрытие — по факту 24h-архива (2026-12-09): `DTE_ARCHIVE_DIR=data/live cargo test --test live_archive -- --ignored`. Хвосты: DVC (один `git init` — решение владельца), 24h cargo-fuzz (Linux/staging — Windows MSVC sancov, задокументировано), 24h soak-тесты (nightly). Reference combiner готов (venue/reference.rs); inverse-variance weighting — Этап II (II.3).
 
+## Этап II — Truth Engine
+
+### Что построено (коммиты 2502d62…edf0be8, 2026-12-09…12-10)
+
+| Блок (план) | Реализация | Статус |
+|---|---|---|
+| II.1 Симулятор (`dte-backtester`) | распределения латентности, queue model (Q_ahead/Q_behind), adverse selection, own-fills loop, replay determinism, zero-alloc гейт | ✅ 20 тестов |
+| II.2.2 Фичи (`dte-alpha`) | multi-level decay imbalance, OFI (определение Cont–Kukanov–Stoikov зафиксировано), VPIN; known-answer тесты | ✅ |
+| II.2.3 Валидация | Purged WF (эмбарго ≥ max(lookback, horizon)), Deflated Sharpe, bootstrap p-value, PBO | ✅ механика; PBO см. оговорки |
+| II.2.4 Быстрый контур | Ridge / ElasticNet / Huber / Logistic, zero-alloc инференс (counting allocator) | ✅ инференс; SIMD-специфика — хвост |
+| II.3 Pricing (`dte-pricing`) | multi-level Microprice (bounded, proptest), signal fusion (inverse-variance), GLFT (монотонность, q_max cap, стабильность 0.823), adverse-поправка, P(Fill) queue-aware | ✅ 30 тестов |
+| II.4 Strategy (`dte-strategy`) | state machine Flat→Quote→Shield→Flatten с гистерезисом, direction-aware MM, mark-out feedback, STP awareness, sizing cap, min requote interval | ✅ 22 теста |
+| II.5 Evaluation | per-regime breakdown, capacity curve, max DD, bootstrap significance | ✅ |
+
+### Гейт Ridge OOS (`crates/alpha/tests/gate_ridge_oos.rs`) — итерации
+
+| Прогон | Архив | Результат | Вердикт |
+|---|---|---|---|
+| naive MM baseline | 1.1 GB | Sharpe **−236** после fees | подтверждает экономику Этапа 0 (stage-0 fee cliff) — публикация без сигнала убыточна |
+| direction-aware MM, v1 | 1.1 GB / 3.7M событий / 161 фолд | Sharpe **+37.7** после fees (zero-fee +38.8 → fees не блокер, adverse selection — блокер), 47 филлов | **INCONCLUSIVE**: p = 0.077 > 0.05; fill rate — узкое место (0.005 BTC за очередями 2–50 BTC) |
+| direction-aware MM, v2 (после фиксов ревью: масштаб сигнала fraction×price, direction-aware сторона котирования) | 4.26M строк / 424 фолда | Sharpe **+18.4** после fees, bootstrap **p = 0.036 < 0.05**, 92 филла | **PASS** формального критерия плана («p > 0.05 → не считаем альфу») |
+| v3 — полный замороженный архив, 3 символа pooled (2026-12-11, `gate_ridge_oos_after_fees`) | 18.7M событий / 11.2M строк / **1116 фолдов** | pooled Sharpe **+11.1** после fees (sym1 +18.4 / sym2 +12.2 / **sym3 −7.1** — adverse selection, не fees: zero-fee −5.5), p = **0.0400**, 285 филлов (92/98/95); zero-fee +11.5 | **PASS** значимости; p не усилился (0.036→0.040) — sym3 тащит пул вниз |
+
+Сигнал реален: IC 0.13–0.20 на всех 3 символах (BTC/ETH/SOL) на OOS-фолдах.
+
+### Оговорки (не фейк-пасс)
+
+1. **Fill rate остаётся главным ограничителем**: 285 филлов на 1116 фолдах; котирование 0.005 BTC за очередями 2–50 BTC. Capacity/fill-rate калибровка на live (Этап III rollout, шаги 3–4, `docs/rollout_gates.md`).
+2. **Честный CSCV PBO (9 конфигов × 3 символа, S=8, n=800k): 0.557 ≥ 0.3 → формальный критерий II.2.3 (PBO < 0.3) ПРОВАЛЕН.** Структура: 8/9 конфигов в плоской полосе Sharpe [10.10, 11.16] — нет изолированного IS-пика, prod делит IS-best (a2_thr50 11.16 vs 11.15); два намеренно деградированных варианта (cap2x 8.94, off1tick 1.38) худшие и IS и OOS. CSCV rank-picking среди статистических tie механически даёт ~0.5. DSR(prod, 9 trials) = 0.858; raw p<0.05 у 3/9, Bonferroni 0.05/9 не проходит никто. **Статус: edge значим (p=0.04) и config-робастен (плоская поверхность), но формальный PBO-гейт не пройден.** Путь закрытия: диверсификация панели конфигов (разные фиче-сеты/модели, не только jitter порогов) — research-работа, критерий не ослабляется. PBO с вырожденной α=0-колонкой (0.143) — не primary (якорит ранги), приведён для полноты.
+3. **Microprice IC ≈ mid** (equal-weight уровни) — известное ограничение, qty-weighted — follow-up.
+4. **Архив заморожен**: sym1 (BTC) не растёт с 2026-12-09 (гейт v2 видел его целиком — bit-exact репродукция), рост 2026-12-10–11 в sym2/sym3; запись остановлена владельцем 2026-12-11. 30-дневная цель плана требует возобновления записи (решение владельца).
+5. **Per-symbol факты**: ticks инферированы из данных (sym1 0.10, sym2/3 0.01 — реестра тиков в репо нет); pooling = конкатенация per-symbol per-second OOS-серий, не cross-asset модель.
+
+### Осознанный de-scope (за флагами, по самому плану v3.0)
+
+- II.2.5 медленный контур (EBM/LightGBM→Rust, golden test) — post-gate; главное правило плана соблюдено: шаг 1 (Ridge) дал плюс раньше.
+- II.2.6 адаптивный контур (RLS/Kalman) — только после устойчивого плюса статики на Purged WF.
+- II.2.7 «высшая лига» (Hawkes/S4/offline RL/Agent FP) — план требует 30+ дней данных, shadow ≥ 2 недель, отдельные ветки.
+- II.2.11 conformal prediction, II.2.12 CUSUM/ADWIN, II.2.13 adversarial suite — post-gate.
+- II.3.6 P(Fill) полная спецификация (size/TIF-conditional, Bayesian update, reliability diagram) — упрощённая queue model; калибровка на live fills (III.5).
+- II.4.3/4.4/4.5 ladder/inventory velocity/taker specifics — частично (базовый sizing cap и flatten есть), полная спецификация — post-gate.
+- `docs/regimes.md` (II.4.8, 5–7 режимов) — не создан; per-regime breakdown в evaluation есть.
+
+**Итог Этапа II (2026-12-10, уточнён 2026-12-11): PASS по значимости, с открытым хвостом PBO.** Сигнал реален и значим на OOS после fees (p = 0.040 на 18.7M событий), симулятор честный, полный цикл signal→quote→fill→markout→correction работает. Экономический вердикт Этапа 0 подтверждён: без MM-программы quote-capture убыточен, альфа живёт в direction-aware режиме при VIP0 (ADR-0002, ADR-0006). Открытый хвост: формальный критерий PBO < 0.3 не пройден (0.557 на 9 конфигах) — см. оговорку 2.
+
+## Этап III — Survival (открыт)
+
+### Сделано (2026-12-09…12-11, verified оркестратором)
+
+| Блок (план) | Реализация | Статус |
+|---|---|---|
+| III.3.1 Первый рубеж (`dte-risk`) | лимиты order/position/notional/open orders, price collar, kill switch **depth + velocity** (drawdown-скорость, plan III.3.2), VaR-lite, fail-closed (peak ≤ 0 → full drawdown) | ✅ 24 теста |
+| III.2 OMS (`dte-oms`) | lifecycle с линейными переходами, clOrdId idempotency, Overfill (checked math до мутации), reconciliation с venue-статусами | ✅ 21–22 теста |
+| III-A runner paper (`dte-runner`) | pipeline BybitFeed→features→model→strategy→risk→OMS-ledger→recorder; paper mode = gate harness; live mode громко падает (post-gate); STOP-файл; ScriptedSource + **NoOpStrategy** harness-типы; генерик strategy stage `Pipeline<S, St = SignalStrategy>` (без dyn) | ✅ 12 тестов (6 unit + 6 гейтов runner_design.md §Гейты), 0 ignored |
+| III.4.7 частично | STOP-файл / kill-safe рестарт (R6), конфиг-проверки на старте pipeline | ✅ базис; hash модельных конфигов — хвост |
+| III.5 rollout gates | `docs/rollout_gates.md` — таблица переходов с числами (budgets.md) и авто-откатами; блокер шагов 1–2: staging VPS Tokyo | ✅ доктаблица (implementation — по мере шагов) |
+| III.3.3 stress design | `docs/stress_design.md` — контракт S.1–S.6 (7 синтетических сценариев, Monte Carlo → CVaR₅); исторические класс — блокер данных (решение владельца) | 🔶 контракт готов, implementation не начата |
+| III.6.1 ADR | `docs/adr.md` — 6 записей (план: ≥ 5): GLFT, direction-aware MM, fusion, ML-дорога, regimes, VIP0/MM-программа | ✅ |
+| Решение | MM/Pro-заявка отложена (2026-12-11): экономика v1 = сигнальный path при VIP0, fee_tiers.md §3 | ✅ зафиксировано (ADR-0006) |
+
+### Остаток Этапа III (по плану, в порядке работ)
+
+1. Stress-сценарии по `stress_design.md` (генераторы в backtester + прогон prod-конфига + Monte Carlo CVaR₅).
+2. Watchdog-супервизор (III.3.2 второй рубеж) — отдельный процесс, REST-фолбэк cancel-all+flatten; design → impl.
+3. Crash recovery / reconcile loop в runner (III.3.5), graceful shutdown.
+4. Observability (III.4.1): structured logs, метрики, alerting — требует рантайм-инфраструктуры.
+5. Staging VPS Tokyo + chrony/PTP → открывает rollout шаги 1–2 (shadow, paper) — решение владельца.
+6. DVC (`git init`), 24h cargo-fuzz (Linux), deployment/secrets/DR (III.4.2–4.9) — по мере приближения к live.
+
