@@ -1,0 +1,25 @@
+[package]
+name = "dte-runner"
+description = "Live/paper runner (Этап III): BybitFeed → features → strategy → risk → OMS → recorder. The ONLY binary that ties all crates together."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "dte-runner"
+path = "src/main.rs"
+
+[dependencies]
+dte-core.workspace = true
+dte-recfmt = { path = "../recfmt" }
+dte-alpha = { path = "../alpha" }
+dte-pricing = { path = "../pricing" }
+dte-strategy = { path = "../strategy" }
+dte-risk = { path = "../risk" }
+dte-oms = { path = "../oms" }
+dte-recorder = { path = "../recorder" }
+dte-bybit = { path = "../bybit" }
+dte-venue = { path = "../venue" }
+serde_json = "1"
+tungstenite = { version = "0.24", features = ["native-tls"] }
+ureq = { version = "2", features = ["native-tls", "json"] }
