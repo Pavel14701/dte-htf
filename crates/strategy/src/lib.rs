@@ -7,8 +7,9 @@
 //!   (Flat / QuoteBid / QuoteAsk / QuoteBoth / Shield / Flatten) and
 //!   [`config::StrategyConfig`];
 //! * [`quote`] — pure S2 sizing (`min(qty_per_quote, cap − |pos|)`, lot
-//!   quantization) and S4 self-trade-prevention quote pairs
-//!   (`bid < fair < ask`, structurally, for any signal/position);
+//!   quantization, Stage-I P(Fill)-scaled sizing) and S4
+//!   self-trade-prevention quote pairs (`bid < fair < ask`, structurally,
+//!   for any signal/position);
 //! * [`engine`] — [`engine::SignalStrategy`]: embeds dte-alpha
 //!   [`FeatureExtractor`] + [`RidgeModel`](dte_alpha::lin::RidgeModel)
 //!   (S3: `signal_raw = predict × mid_raw × α`), the dte-pricing stack
@@ -37,4 +38,4 @@ pub use engine::{apply_book_to, wire_from_sim, SignalStrategy, MARKOUT_HORIZON_N
 
 pub mod evaluation;
 pub use evaluation::{evaluate, CapacityPoint, EvaluationReport, RegimeStats, TaggedFill};
-pub use quote::{quantize_qty, quote_qty, reduce_qty, two_sided_quotes};
+pub use quote::{quantize_qty, quote_qty, reduce_qty, scaled_quote_qty, two_sided_quotes};

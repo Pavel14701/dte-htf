@@ -43,12 +43,64 @@ pub enum Regime {
     Flatten,
 }
 
+/// P(Fill)-scaled quote sizing (Stage I integration of the calibrated
+/// logistic fill model, `docs/pricing_design.md` §P4 / PR №6 stage D/I).
+///
+/// When enabled **and** a [`PFillModel`](dte_pricing::PFillModel) is
+/// attached to the engine (builder `SignalStrategy::with_pfill_model`),
+/// every quote placement predicts the fill probability `p` from the
+/// 6 gate-harness features and scales the base size by
+/// `clamp(p / p_ref, size_floor, 1.0)` where `p_ref` is the rolling median
+/// of recently predicted probabilities (a relative baseline — the sizing
+/// reacts to p *relative to the recent regime*, not in absolute terms).
+/// The scale is applied to the base size **before** lot quantization.
+///
+/// `enabled` defaults to **false** (plan-pinned): the feature ships dark
+/// until calibration is promoted; with the flag off (or no model
+/// attached) the engine's behavior is bit-identical to the pre-existing
+/// sizing — no feature tracking, no model calls, no size changes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct PfillSizingConfig {
+    /// Master switch (default **false**, plan-pinned). When false the
+    /// engine ignores an attached model entirely and sizes quotes exactly
+    /// as before (bit-identical control).
+    pub enabled: bool,
+    /// Lower clamp of the scale factor (default 0.2): a fill probability
+    /// far below the rolling reference shrinks the quote to at most 20% of
+    /// the base size — never to zero (a sub-lot scaled size still skips
+    /// through the normal lot quantization, the existing 0-skip rule).
+    /// Defensive clamps at use site: NaN/±inf degrade to the 0.2 default,
+    /// values outside `[0, 1]` are clamped into it.
+    pub size_floor: f64,
+    /// Rolling window (sim ms) of the `p_ref` median: predicted
+    /// probabilities older than this are evicted (default 900_000 =
+    /// 15 min). Defensive floor at use site: values < 1 are treated as 1.
+    pub p_ref_window_ms: i64,
+    /// `p_ref` value during warmup — used until at least 8 samples are in
+    /// the window (default 0.5, the neutral prior; the constant is
+    /// documented on the engine). Defensive clamps at use site: NaN/±inf
+    /// degrade to 0.5, values outside `[0, 1]` are clamped.
+    pub p_ref_warmup: f64,
+}
+
+impl Default for PfillSizingConfig {
+    fn default() -> PfillSizingConfig {
+        PfillSizingConfig {
+            enabled: false,
+            size_floor: 0.2,
+            p_ref_window_ms: 900_000,
+            p_ref_warmup: 0.5,
+        }
+    }
+}
+
 /// Strategy configuration (S1–S3; defaults mirror the α-gate harness).
 ///
 /// All money/qty fields are integers (raw fixed units: price scale 1e-4,
 /// qty scale 1e-6). Floats appear only in the signal/model domain
-/// (`signal_threshold_raw`, `alpha`, `shield_multiplier`) — the documented
-/// numeric boundary: floats are decision parameters, integers are money.
+/// (`signal_threshold_raw`, `alpha`, `shield_multiplier`, and the
+/// P(Fill)-sizing parameters) — the documented numeric boundary: floats
+/// are decision parameters, integers are money.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct StrategyConfig {
     /// Quote half-spread in raw price units around the fair anchor
@@ -79,6 +131,9 @@ pub struct StrategyConfig {
     /// Size quantization step in raw qty units (default 100 = 0.0001 BTC).
     /// Sizes are truncated to whole lots; a size below one lot is skipped.
     pub lot_step_raw: i64,
+    /// P(Fill)-scaled sizing parameters (Stage I; all disabled by
+    /// default — see [`PfillSizingConfig`]).
+    pub pfill_sizing: PfillSizingConfig,
 }
 
 impl Default for StrategyConfig {
@@ -93,6 +148,7 @@ impl Default for StrategyConfig {
             adverse_window: 50,
             min_requote_events: 5,
             lot_step_raw: 100,
+            pfill_sizing: PfillSizingConfig::default(),
         }
     }
 }
@@ -131,6 +187,12 @@ mod tests {
         assert_eq!(c.adverse_window, 50);
         assert_eq!(c.min_requote_events, 5);
         assert_eq!(c.lot_step_raw, 100);
+        // P(Fill)-sizing: ships dark (plan-pinned flag default false).
+        let p = c.pfill_sizing;
+        assert!(!p.enabled);
+        assert_eq!(p.size_floor, 0.2);
+        assert_eq!(p.p_ref_window_ms, 900_000);
+        assert_eq!(p.p_ref_warmup, 0.5);
     }
 
     #[test]

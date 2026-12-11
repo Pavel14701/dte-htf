@@ -37,6 +37,35 @@ pub fn quote_qty(position_raw: i64, cfg: &StrategyConfig) -> i64 {
     quantize_qty(qty, cfg.lot_floor_raw())
 }
 
+/// P(Fill)-scaled quote size (Stage I): `quantize(base_qty × scale)`.
+///
+/// Order of operations is pinned: the float scale multiplies the base size
+/// **before** lot quantization, so the placed size is
+/// `lots(scale × base)` — not `scale × lots(base)` (the two differ by up
+/// to one lot; scaling first keeps the effective fill-probability weight
+/// of the truncation residue negligible for large quotes). Conversion
+/// order inside the product: `scale` is clamped into `[0, 1]` (a
+/// non-finite scale degrades to 0 = skip — nothing defensible comes from
+/// a poisoned factor), the float product is rounded to the nearest whole
+/// raw unit (pricing-crate float→raw convention), then the ordinary lot
+/// truncation applies — a scaled remainder below one lot quantizes to 0
+/// and the caller skips the quote (the existing 0-skip rule).
+#[must_use]
+pub fn scaled_quote_qty(base_qty_raw: i64, scale: f64, lot_step_raw: i64) -> i64 {
+    if base_qty_raw <= 0 {
+        return 0;
+    }
+    let s = if scale.is_finite() {
+        scale.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    // `base × s ≤ base ≤ i64::MAX` (s ≤ 1) and the product is ≥ 0, so the
+    // saturating float→i64 cast cannot clip a legitimate value.
+    let scaled = (base_qty_raw as f64 * s).round() as i64;
+    quantize_qty(scaled.max(0), lot_step_raw)
+}
+
 /// Reduce-only size for [`crate::Regime::Flatten`]:
 /// `min(qty_per_quote, |position|)` quantized to whole lots — by
 /// construction the order can only shrink the position, never open one.
@@ -114,6 +143,24 @@ mod tests {
         assert_eq!(quote_qty(20_000, &cfg), 0, "at cap: no quoting");
         assert_eq!(quote_qty(-18_000, &cfg), 2_000, "symmetric on shorts");
         assert_eq!(quote_qty(25_000, &cfg), 0, "beyond cap: no quoting");
+    }
+
+    #[test]
+    fn scaled_quote_qty_scales_before_lot_truncation() {
+        // scale applied BEFORE quantization: 5000 × 0.2 = 1000 (10 lots).
+        assert_eq!(scaled_quote_qty(5_000, 0.2, 100), 1_000);
+        // Upper clamp: scale 1.0 (or above) reproduces the base exactly.
+        assert_eq!(scaled_quote_qty(5_000, 1.0, 100), 5_000);
+        assert_eq!(scaled_quote_qty(5_000, 1e9, 100), 5_000);
+        // Truncation of a scaled remainder: 5000 × 0.23 = 1150 → 1100.
+        assert_eq!(scaled_quote_qty(5_000, 0.23, 100), 1_100);
+        // Sub-lot scaled size quantizes to 0 (the caller skips).
+        assert_eq!(scaled_quote_qty(5_000, 0.01, 100), 0);
+        // Non-finite scale degrades to skip; non-positive base likewise.
+        assert_eq!(scaled_quote_qty(5_000, f64::NAN, 100), 0);
+        assert_eq!(scaled_quote_qty(5_000, f64::INFINITY, 100), 0);
+        assert_eq!(scaled_quote_qty(0, 0.5, 100), 0);
+        assert_eq!(scaled_quote_qty(-5, 0.5, 100), 0);
     }
 
     #[test]

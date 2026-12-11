@@ -18,6 +18,25 @@
 //! **Determinism:** state is `Vec`/`VecDeque`/arrays only; every decision
 //! is a pure function of the events seen so far. No wall clock: the
 //! mark-out horizon is measured in sim time (`EventCtx::sim_time_ns`).
+//!
+//! **Stage I — P(Fill)-scaled sizing (dark by default):** when
+//! [`StrategyConfig::pfill_sizing`] is enabled **and** the calibrated
+//! [`PFillModel`] is attached (builder
+//! [`SignalStrategy::with_pfill_model`]), each quote placement predicts
+//! the fill probability from the 6 gate-harness features
+//! (`[distance_ticks, q_ahead_lots, size_lots, spread_ticks, trade_rate,
+//! queue_depletion_rate]`, same semantics as the P6 calibration harness —
+//! see [`dte_pricing::PFillModel`]) and scales the base size by
+//! `clamp(p / p_ref, size_floor, 1.0)` with `p_ref` = rolling median of
+//! recent predictions over `p_ref_window_ms` (warmup value 0.5 until ≥
+//! [`PFILL_WARMUP_SAMPLES`] = 8 samples). Scale applies BEFORE lot
+//! quantization ([`scaled_quote_qty`]); a scaled size of 0 skips the
+//! placement (the existing 0-skip rule); the reduce-only Flatten path is
+//! never scaled (risk reduction is not throttled by fill probability).
+//! With the flag off or no model attached, every code path is
+//! **bit-identical** to the legacy sizing: all P(Fill) tracking
+//! (touch-level history, prediction window) is guarded behind the active
+//! flag and costs one branch per book event.
 
 use std::collections::VecDeque;
 
@@ -34,12 +53,13 @@ use dte_core::events::{
 };
 use dte_core::{BookUpdate, FixedVec, OrderBook};
 use dte_pricing::{
-    compute_microprice, AdverseCorrection, AdverseState, EwmaVariance, GlftConfig, MicropriceConfig,
+    compute_microprice, AdverseCorrection, AdverseState, EwmaVariance, GlftConfig,
+    MicropriceConfig, PFillModel,
 };
 use dte_recfmt::WireEvent;
 
 use crate::config::{Regime, StrategyConfig};
-use crate::quote::{quote_qty, reduce_qty, two_sided_quotes};
+use crate::quote::{quote_qty, reduce_qty, scaled_quote_qty, two_sided_quotes};
 
 /// Side indexes into the `[Option<QuoteIntent>; 2]` wanted-quote slots.
 const BID: usize = 0;
@@ -55,6 +75,42 @@ pub const MARKOUT_HORIZON_NS: i64 = 250_000_000;
 /// (`α = 1 − exp(−ln2 / 64)` — 64-event half-life). A model parameter,
 /// not money — float by contract.
 const EWMA_ALPHA: f64 = 0.010_765_802_850_244_633;
+
+/// P(Fill) sizing: rolling-median warmup — `p_ref` keeps its neutral
+/// prior ([`StrategyConfig::pfill_sizing`] `p_ref_warmup`, default 0.5)
+/// until at least this many predictions are in the window (documented
+/// Stage I constant: 8 placements).
+const PFILL_WARMUP_SAMPLES: usize = 8;
+/// P(Fill) sizing: trailing window (ms) of the queue-depletion-rate
+/// feature — `(level qty now − level qty N ms ago) / elapsed ms` over the
+/// last 250 ms of book events (the P6 gate-harness spec).
+const PFILL_DEPLETION_WINDOW_MS: i64 = 250;
+/// P(Fill) sizing: hard capacity cap of the touch-level history (the
+/// "oldest available sample" lookup rule keeps the depletion feature
+/// total under truncation at extreme book-event rates; gate-harness
+/// parity).
+const PFILL_LEVEL_HIST_CAP: usize = 1 << 16;
+/// P(Fill) sizing: gate-harness scale divisor for queue depth and order
+/// size — both enter the feature vector as **raw/1000** (a 0.005-coin
+/// quote → 5.0, a 1M-raw level → 1000.0).
+const PFILL_QTY_SCALE: f64 = 1000.0;
+
+/// One book-event snapshot of the two touch levels for the
+/// queue-depletion-rate feature (P6 gate-harness semantics: ONE entry per
+/// book event keeps the placement-time lookup a single linear scan over
+/// the trailing window — the touch prices move, so per-level deques would
+/// leak keys; a level's (ts, qty) history is recovered by price match).
+#[derive(Clone, Copy, Debug)]
+struct TouchSample {
+    /// Sim-local ms (monotone; both window ends use this axis).
+    ts_ms: i64,
+    /// Best bid (price, qty), zeros when the side is empty.
+    bid_px: i64,
+    bid_qty: i64,
+    /// Best ask (price, qty), zeros when the side is empty.
+    ask_px: i64,
+    ask_qty: i64,
+}
 
 /// One fill awaiting its mark-out measurement (FIFO by due time).
 #[derive(Copy, Clone, Debug)]
@@ -108,6 +164,16 @@ pub struct SignalStrategy {
     pending: VecDeque<PendingMarkout>,
     /// Reused extractor output buffer (one row per book event at most).
     rows: Vec<FeatureRow>,
+    /// Calibrated P(Fill) model — attached via the [`with_pfill_model`]
+    /// builder (default `None`); only consulted when the config flag
+    /// `pfill_sizing.enabled` is also set.
+    pfill_model: Option<PFillModel>,
+    /// Touch-level history for the depletion-rate feature (one sample per
+    /// book event). Maintained ONLY while P(Fill) sizing is active.
+    pfill_level_hist: VecDeque<TouchSample>,
+    /// Rolling `(ts_ms, p)` window of placement predictions for the
+    /// `p_ref` median. Maintained ONLY while P(Fill) sizing is active.
+    pfill_p_window: VecDeque<(i64, f64)>,
 }
 
 impl core::fmt::Debug for SignalStrategy {
@@ -156,7 +222,20 @@ impl SignalStrategy {
             last_pos_raw: 0,
             pending: VecDeque::new(),
             rows: Vec::with_capacity(1),
+            pfill_model: None,
+            pfill_level_hist: VecDeque::new(),
+            pfill_p_window: VecDeque::new(),
         }
+    }
+
+    /// Attach the calibrated P(Fill) model (Stage I). `None` (the default)
+    /// or the `pfill_sizing.enabled = false` config flag both leave the
+    /// engine bit-identical to the legacy sizing. Chain after [`new`]:
+    /// `SignalStrategy::new(cfg, model).with_pfill_model(Some(pfill))`.
+    #[must_use]
+    pub fn with_pfill_model(mut self, model: Option<PFillModel>) -> SignalStrategy {
+        self.pfill_model = model;
+        self
     }
 
     /// Current regime (S1).
@@ -267,10 +346,223 @@ impl SignalStrategy {
         }
     }
 
+    // --- Stage I: P(Fill)-scaled sizing (active only when the config
+    // flag is set AND a model is attached; every method below is a no-op
+    // otherwise and the tracking state stays empty). --------------------
+
+    /// P(Fill) sizing is live only when BOTH the config flag is set and a
+    /// validated model is attached — the flag alone must not change any
+    /// behavior (bit-identical control requirement).
+    fn pfill_active(&self) -> bool {
+        self.cfg.pfill_sizing.enabled && self.pfill_model.is_some()
+    }
+
+    /// Push one touch-level sample and prune the trailing
+    /// [`PFILL_DEPLETION_WINDOW_MS`] window (one entry per book event; the
+    /// deque stays window-sized because every book event prunes — a future
+    /// lookup's reference time is `t − window` with `t > now`, so samples
+    /// older than `now − window` can never be selected again). Capacity
+    /// guard mirrors the gate harness's `P6_LEVEL_HIST_CAP`.
+    fn record_touch_snapshot(&mut self, ctx: &EventCtx<'_>) {
+        let now_ms = ctx.sim_time_ns.div_euclid(1_000_000);
+        self.pfill_level_hist.push_back(TouchSample {
+            ts_ms: now_ms,
+            bid_px: ctx.book.best_bid().map_or(0, |p| p.raw()),
+            bid_qty: ctx.book.best_bid_qty().map_or(0, |q| q.raw()),
+            ask_px: ctx.book.best_ask().map_or(0, |p| p.raw()),
+            ask_qty: ctx.book.best_ask_qty().map_or(0, |q| q.raw()),
+        });
+        while self
+            .pfill_level_hist
+            .front()
+            .is_some_and(|s| s.ts_ms < now_ms - PFILL_DEPLETION_WINDOW_MS)
+        {
+            self.pfill_level_hist.pop_front();
+        }
+        while self.pfill_level_hist.len() > PFILL_LEVEL_HIST_CAP {
+            self.pfill_level_hist.pop_front();
+        }
+    }
+
+    /// Queue depletion rate of the level at `(side, price_raw)` over the
+    /// trailing [`PFILL_DEPLETION_WINDOW_MS`], raw qty per ms. `q_now` is
+    /// the decision-time level qty (the `book_level_qty` lookup, the same
+    /// term the q_ahead proxy uses). Reference-sample selection — the
+    /// documented gate-harness fallback rules:
+    /// 1. the LAST touch-history sample at/before `now − window` matching
+    ///    the price — the level's state "N ms ago";
+    /// 2. else the OLDEST matching sample inside the window (the level was
+    ///    not the touch that far back — the touch moved onto this price
+    ///    recently);
+    /// 3. else (the price never was the touch in the window — deeper
+    ///    offsets than touch-joining configs) the neutral rate 0.0.
+    fn depletion_rate(&self, side: Side, price_raw: i64, now_ms: i64, q_now: i64) -> f64 {
+        let t_ref = now_ms - PFILL_DEPLETION_WINDOW_MS;
+        let mut qty_then: Option<(i64, i64)> = None; // rule 1 — last match wins
+        let mut oldest_in_window: Option<(i64, i64)> = None; // rule 2 — first match kept
+        for s in &self.pfill_level_hist {
+            let (px, qty) = match side {
+                Side::Bid => (s.bid_px, s.bid_qty),
+                Side::Ask => (s.ask_px, s.ask_qty),
+            };
+            if px != price_raw {
+                continue;
+            }
+            if s.ts_ms <= t_ref {
+                qty_then = Some((s.ts_ms, qty));
+            } else if oldest_in_window.is_none() {
+                oldest_in_window = Some((s.ts_ms, qty));
+            }
+        }
+        let (ts_then, q_then) = match (qty_then, oldest_in_window) {
+            (Some(v), _) => v,
+            (None, Some(v)) => v,
+            (None, None) => return 0.0,
+        };
+        let elapsed_ms = now_ms - ts_then;
+        if elapsed_ms <= 0 {
+            return 0.0; // only possible for the just-recorded decision sample
+        }
+        (q_now - q_then) as f64 / elapsed_ms as f64
+    }
+
+    /// Predict P(fill) for one placement (gate-harness 6-feature row —
+    /// feature semantics documented on [`dte_pricing::PFillModel`]) and
+    /// record it into the rolling `p_ref` window (evicting entries older
+    /// than `p_ref_window_ms`). Caller must ensure [`pfill_active`].
+    fn pfill_predict_at(
+        &mut self,
+        ctx: &EventCtx<'_>,
+        side: Side,
+        price_raw: i64,
+        size_raw: i64,
+    ) -> f64 {
+        let now_ms = ctx.sim_time_ns.div_euclid(1_000_000);
+        let tick_raw = self.feat_cfg.tick.raw() as f64;
+        let touch_raw = match side {
+            Side::Bid => ctx.book.best_bid(),
+            Side::Ask => ctx.book.best_ask(),
+        };
+        let distance_ticks = match touch_raw {
+            Some(t) => (price_raw - t.raw()).abs() as f64 / tick_raw,
+            None => 0.0, // defensive: a placed side always has a touch
+        };
+        // q_ahead proxy — the simulator's `materialize_place` rule
+        // evaluated at decision time: venue qty at our level + our own
+        // earlier resting orders at the same price (this order is not
+        // resting yet, so it correctly excludes itself).
+        let venue_qty = book_level_qty(ctx.book, side, price_raw);
+        let mut q_ahead = venue_qty;
+        for o in ctx
+            .open_orders
+            .iter()
+            .filter(|o| o.side == side && o.price_raw == price_raw)
+        {
+            q_ahead = q_ahead.saturating_add(o.remaining_qty_raw);
+        }
+        // Depletion tracks the VENUE level (our own orders are not part of
+        // the venue feed) — equal to q_ahead for touch-joining configs.
+        let depletion_rate = self.depletion_rate(side, price_raw, now_ms, venue_qty);
+        // Spread / trade rate: the extractor row this decision used.
+        let (spread_ticks, trade_rate) = match self.rows.last() {
+            Some(r) => (r.spread_ticks, r.trade_rate),
+            None => (0.0, 0.0), // defensive default (no emitted row yet)
+        };
+        let features = [
+            distance_ticks,
+            q_ahead as f64 / PFILL_QTY_SCALE,
+            size_raw as f64 / PFILL_QTY_SCALE,
+            spread_ticks,
+            trade_rate,
+            depletion_rate,
+        ];
+        let p = self
+            .pfill_model
+            .as_ref()
+            .expect("pfill_active implies a model")
+            .predict_proba(&features);
+        // Rolling p_ref window: record, then evict older than the window.
+        self.pfill_p_window.push_back((now_ms, p));
+        let horizon = now_ms.saturating_sub(self.cfg.pfill_sizing.p_ref_window_ms.max(1));
+        while self
+            .pfill_p_window
+            .front()
+            .is_some_and(|&(ts, _)| ts < horizon)
+        {
+            self.pfill_p_window.pop_front();
+        }
+        p
+    }
+
+    /// Scale factor for one placement: `clamp(p / p_ref, size_floor, 1.0)`
+    /// where `p_ref` is the median of the rolling prediction window (the
+    /// neutral warmup value until [`PFILL_WARMUP_SAMPLES`] samples are in).
+    /// Config fields are defensively sanitized (NaN/±inf `size_floor`
+    /// degrades to the 0.2 default, out-of-range values clamp into
+    /// `[0, 1]`; same for the warmup). A degenerate reference (`p_ref ≤ 0`
+    /// — every recent prediction was exactly 0) carries no relative
+    /// signal → unscaled (factor 1.0).
+    fn pfill_scale(&self, p: f64) -> f64 {
+        let pc = &self.cfg.pfill_sizing;
+        let floor = if pc.size_floor.is_finite() {
+            pc.size_floor
+        } else {
+            0.2
+        };
+        let floor = floor.clamp(0.0, 1.0);
+        let warmup = if pc.p_ref_warmup.is_finite() {
+            pc.p_ref_warmup
+        } else {
+            0.5
+        };
+        let warmup = warmup.clamp(0.0, 1.0);
+        let p_ref = if self.pfill_p_window.len() >= PFILL_WARMUP_SAMPLES {
+            // Rolling median, `total_cmp` sort (determinism contract; the
+            // even case averages the two central order statistics).
+            let mut v: Vec<f64> = self.pfill_p_window.iter().map(|&(_, p)| p).collect();
+            v.sort_by(f64::total_cmp);
+            let mid = v.len() / 2;
+            if v.len() % 2 == 1 {
+                v[mid]
+            } else {
+                (v[mid - 1] + v[mid]) / 2.0
+            }
+        } else {
+            warmup
+        };
+        if p_ref.is_finite() && p_ref > 0.0 {
+            (p / p_ref).clamp(floor, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Place-time size for one side. Legacy pass-through (the base size,
+    /// already lot-quantized by [`quote_qty`]) when P(Fill) sizing is
+    /// inactive — bit-identical to the pre-Stage-I engine. Active path:
+    /// predict `p` at `(side, price)`, scale = `clamp(p / p_ref, floor,
+    /// 1.0)`, `quantize(base × scale)`; a scaled size of 0 skips the
+    /// placement exactly like the legacy 0-skip (the side is left empty →
+    /// its leftovers cancel through the normal cadence).
+    fn place_qty(&mut self, ctx: &EventCtx<'_>, side: Side, price_raw: i64, base_qty: i64) -> i64 {
+        if !self.pfill_active() {
+            return base_qty;
+        }
+        if base_qty <= 0 {
+            return 0; // no inventory room: no placement, no window sample
+        }
+        let p = self.pfill_predict_at(ctx, side, price_raw, base_qty);
+        let scale = self.pfill_scale(p);
+        scaled_quote_qty(base_qty, scale, self.cfg.lot_floor_raw())
+    }
+
     /// Quote requests for the current regime, or `None` when the book has
     /// no safe two-sided top (one-sided / locked / crossed → STP: skip
     /// quoting, cancel leftovers). Slot 0 = bid, slot 1 = ask.
-    fn wanted_quotes(&self, ctx: &EventCtx<'_>) -> Option<[Option<QuoteIntent>; 2]> {
+    ///
+    /// Takes `&mut self`: the active P(Fill) path records predictions and
+    /// touch history (Stage I).
+    fn wanted_quotes(&mut self, ctx: &EventCtx<'_>) -> Option<[Option<QuoteIntent>; 2]> {
         let (Some(best_bid), Some(best_ask)) = (ctx.book.best_bid(), ctx.book.best_ask()) else {
             return None;
         };
@@ -286,18 +578,24 @@ impl SignalStrategy {
             Regime::Flat => {}
             Regime::QuoteBid => {
                 if qty > 0 {
-                    wanted[BID] = Some(QuoteIntent {
-                        price_raw: bb,
-                        qty_raw: qty,
-                    });
+                    let bid_qty = self.place_qty(ctx, Side::Bid, bb, qty);
+                    if bid_qty > 0 {
+                        wanted[BID] = Some(QuoteIntent {
+                            price_raw: bb,
+                            qty_raw: bid_qty,
+                        });
+                    }
                 }
             }
             Regime::QuoteAsk => {
                 if qty > 0 {
-                    wanted[ASK] = Some(QuoteIntent {
-                        price_raw: ba,
-                        qty_raw: qty,
-                    });
+                    let ask_qty = self.place_qty(ctx, Side::Ask, ba, qty);
+                    if ask_qty > 0 {
+                        wanted[ASK] = Some(QuoteIntent {
+                            price_raw: ba,
+                            qty_raw: ask_qty,
+                        });
+                    }
                 }
             }
             Regime::QuoteBoth | Regime::Shield => {
@@ -327,18 +625,30 @@ impl SignalStrategy {
                     return Some(wanted); // STP skip cycle: cancels only
                 };
                 if qty > 0 {
-                    wanted[BID] = Some(QuoteIntent {
-                        price_raw: bid,
-                        qty_raw: qty,
-                    });
-                    wanted[ASK] = Some(QuoteIntent {
-                        price_raw: ask,
-                        qty_raw: qty,
-                    });
+                    // Each side is a separate placement with its own
+                    // price → its own predicted p (both recorded into the
+                    // p_ref window when P(Fill) sizing is active).
+                    let bid_qty = self.place_qty(ctx, Side::Bid, bid, qty);
+                    let ask_qty = self.place_qty(ctx, Side::Ask, ask, qty);
+                    if bid_qty > 0 {
+                        wanted[BID] = Some(QuoteIntent {
+                            price_raw: bid,
+                            qty_raw: bid_qty,
+                        });
+                    }
+                    if ask_qty > 0 {
+                        wanted[ASK] = Some(QuoteIntent {
+                            price_raw: ask,
+                            qty_raw: ask_qty,
+                        });
+                    }
                 }
             }
             Regime::Flatten => {
                 // Opposite side only, reduce-only size, at the touch.
+                // Deliberately NOT P(Fill)-scaled: flattening is risk
+                // reduction — shrinking it on a low fill probability
+                // would throttle the de-risking exit.
                 let reduce = reduce_qty(pos, &self.cfg);
                 if reduce > 0 {
                     if pos > 0 {
@@ -357,6 +667,40 @@ impl SignalStrategy {
         }
         Some(wanted)
     }
+}
+
+/// Venue level qty at `(side, price_raw)` — the exact
+/// `crates/backtester/src/sim.rs::level_qty` binary-search semantic
+/// (best-first sorted side), with an absent level mapped to 0 (the sim's
+/// `unwrap_or(0)`). This is the "venue qty at our price level" term of
+/// the place-time q_ahead proxy and the "level qty now" term of the
+/// depletion rate — shared semantics with the P6 gate harness.
+fn book_level_qty(book: &OrderBook, side: Side, price_raw: i64) -> i64 {
+    let s = match side {
+        Side::Bid => book.bids(),
+        Side::Ask => book.asks(),
+    };
+    let (mut lo, mut hi) = (0usize, s.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let Some((p, q)) = s.level(mid) else {
+            return 0;
+        };
+        if p == price_raw {
+            return q;
+        }
+        // Target better than probed price → target lies to the left.
+        let target_is_better = match side {
+            Side::Bid => price_raw > p,
+            Side::Ask => price_raw < p,
+        };
+        if target_is_better {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    0
 }
 
 /// Reconcile resting orders with the requested quotes (deterministic):
@@ -549,6 +893,12 @@ impl Strategy for SignalStrategy {
         // the venue book was wiped under any resting orders — they are
         // stale views and the price-mismatch path below cancels/replaces
         // them through the normal cadence.
+        // P(Fill) tracking (depletion-rate history): one touch snapshot
+        // per book event, ONLY while sizing is active (one branch of cost
+        // otherwise — the bit-identical control guarantee).
+        if self.pfill_active() {
+            self.record_touch_snapshot(ctx);
+        }
         match self.wanted_quotes(ctx) {
             Some(wanted) => manage_orders(ctx.open_orders, &wanted),
             None => ctx

@@ -15,6 +15,17 @@
 //! non-increasing in distance — enforced for **any** input, including
 //! hostile ones (`k < 0` clamps to 0; non-finite distance/k never reach
 //! `exp` as NaN; see [`p_fill`]).
+//!
+//! **Stage I — the calibrated model.** [`PFillModel`] wraps the calibrated
+//! logistic P(Fill) (PR №6 stage D/I: kind=[`ModelKind::Logistic`] over the
+//! 6 gate-harness features; P6 calibration gate **PASS** — ECE 0.0342 <
+//! 0.05, AUC 0.895 on OOS, Platt intercept correction folded in). The
+//! exp-decay [`p_fill`] stays the **fallback** model: its semantics and
+//! proptest gates are unchanged, and at prod offset-0 quoting it
+//! degenerates to the constant P = 1 (`distance_ticks ≡ 0`) — it is only
+//! meaningful for off-touch quoting.
+
+use dte_alpha::lin::{sigmoid, ModelError, ModelKind, RidgeModel};
 
 /// P(Fill) configuration (§P4).
 #[derive(Copy, Clone, Debug, PartialEq)]
@@ -56,6 +67,87 @@ pub fn p_fill(distance_ticks: f64, k: f64) -> f64 {
     }
     // −k·|d| ≤ 0 and finite → exp ∈ (0, 1]; the clamp is documentation.
     (-k * distance_ticks.abs()).exp().clamp(0.0, 1.0)
+}
+
+/// The **calibrated** logistic P(Fill) model (PR №6 stage D/I) — a typed
+/// wrapper over a dte-alpha [`RidgeModel`] with `kind = Logistic`.
+///
+/// * **Score vs probability:** [`RidgeModel::predict`] returns the LINEAR
+///   score for every kind; for Logistic that score is the log-odds, so the
+///   probability is `sigmoid(score)`
+///   ([`predict_proba`](PFillModel::predict_proba)). The wrapper exists to
+///   make that call-site convention total: a non-Logistic model is refused
+///   at construction (see [`PFillModel::from_model`]) instead of silently
+///   interpreting a fraction-of-mid Ridge score as a log-odds.
+/// * **Feature order (pinned by the P6 gate harness, 6 columns):**
+///   `[distance_ticks, q_ahead_lots, size_lots, spread_ticks, trade_rate,
+///   queue_depletion_rate]` — queue depth and order size enter as
+///   **raw/1000** (documented gate-harness scale; 0.005-coin quote → 5.0,
+///   a 1M-raw level → 1000.0), `distance_ticks = |quote − touch| / tick`,
+///   spread in fractional ticks, trade rate = trades in the extractor's
+///   rolling window, and the depletion rate = trailing-250 ms level-qty
+///   velocity (raw qty per ms). The feature COUNT is the model's `p`
+///   ([`predict`](RidgeModel::predict) asserts the shape).
+/// * **Intercept convention (serialization):** the stored `intercept`
+///   ALREADY carries the Platt recalibration correction — the balanced
+///   class weighting of the P6 fit shifts the log-odds baseline, and the
+///   1-D Newton recalibration (Δc = −2.3485) is **folded into the
+///   intercept before `to_json`**, so a round-tripped model predicts
+///   calibrated probabilities directly with no post-load correction step.
+///   Consumers must NOT add Δc again.
+/// * **Calibration status:** trained on the 3-class gate-harness dataset
+///   (FILLED / CANCEL_BEFORE_TOUCH / CANCEL_AFTER_TOUCH, third class
+///   excluded); P6 gate **PASS** — ECE(logistic recalibrated) = 0.0342 <
+///   0.05 on OOS, AUC 0.895. The exp-decay [`p_fill`] remains the
+///   fallback for off-touch quoting.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PFillModel {
+    /// The validated Logistic model (log-odds score + folded intercept).
+    model: RidgeModel,
+}
+
+impl PFillModel {
+    /// Wrap a fitted Logistic model. Returns
+    /// `Err(ModelError::BadFormat(..))` when `model.kind` is not
+    /// [`ModelKind::Logistic`] — every other kind's `predict` output is a
+    /// plain regression score, and interpreting it as a log-odds would be
+    /// a silent unit error (validated loudly instead, per the crate
+    /// convention of refusing wrong-shaped/wrong-kind inputs at the
+    /// boundary).
+    pub fn from_model(model: RidgeModel) -> Result<PFillModel, ModelError> {
+        if model.kind != ModelKind::Logistic {
+            return Err(ModelError::BadFormat(
+                "PFillModel requires kind=logistic (predict is a log-odds score)",
+            ));
+        }
+        Ok(PFillModel { model })
+    }
+
+    /// The wrapped model (kind, weights, folded intercept) — read access
+    /// for orchestration/telemetry.
+    #[must_use]
+    pub const fn model(&self) -> &RidgeModel {
+        &self.model
+    }
+
+    /// Calibrated fill probability for one gate-harness feature row
+    /// (order documented on [`PFillModel`]). `sigmoid` is a hard-clamped
+    /// Padé surrogate with range `[0, 1]` by construction; defensively the
+    /// result is additionally clamped into `[0, 1]`, and a **non-finite**
+    /// score (reachable only from a corrupt/hostile model or feature row —
+    /// NaN propagates through `sigmoid`'s clamps) degrades to `0.0` = "no
+    /// fill" (the conservative end for sizing: the caller scales the quote
+    /// down to its floor instead of NaN-poisoning the decision).
+    #[must_use]
+    pub fn predict_proba(&self, features: &[f64]) -> f64 {
+        let score = self.model.predict(features);
+        let p = sigmoid(score);
+        if p.is_finite() {
+            p.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 #[cfg(test)]

@@ -8,7 +8,9 @@
 //!   archive calibration, signal from dte-alpha [`RidgeModel`](https://docs.rs/dte-alpha) predict);
 //! * [`glft`] — P3: Guéant–Lehalle–Fernandez-Tang closed-form quotes plus
 //!   the caller-side [`glft::EwmaVariance`] for the σ² estimate;
-//! * [`pfill`] — P4: parametric `P(fill) = exp(−k·|distance_ticks|)`;
+//! * [`pfill`] — P4: the calibrated logistic P(Fill) (`PFillModel`, P6
+//!   gate PASS: ECE 0.0342) with the parametric exp-decay
+//!   `P(fill) = exp(−k·|distance_ticks|)` as fallback;
 //! * [`adverse`] — P5: rolling mark-out window → quote-width multiplier
 //!   (adverse selection widening with hysteresis).
 //!
@@ -45,4 +47,4 @@ pub use adverse::{AdverseCorrection, AdverseState};
 pub use fair_value::{compute_fair, FairValueConfig};
 pub use glft::{glft_quotes, EwmaVariance, GlftConfig, GlftQuotes};
 pub use microprice::{compute_microprice, Microprice, MicropriceConfig};
-pub use pfill::{p_fill, PFillConfig};
+pub use pfill::{p_fill, PFillConfig, PFillModel};

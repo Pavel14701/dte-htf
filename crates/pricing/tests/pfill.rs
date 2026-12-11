@@ -3,10 +3,14 @@
 //! * `pfill_monotone_decreasing_proptest` — P non-increasing in distance,
 //!   `P(0) = 1.0` exactly;
 //! * `pfill_bounds_proptest` — `P ∈ [0, 1]` for any (incl. hostile) input.
+//! * Stage I additions: the calibrated [`PFillModel`] wrapper —
+//!   monotone non-decreasing proba in the linear score (grid), `[0, 1]`
+//!   bounds incl. hostile rows, non-Logistic kinds rejected.
 //!
 //! Full-depth run: `DTE_PROPTEST_CASES=100000 cargo test -p dte-pricing --test pfill`
 
-use dte_pricing::{p_fill, PFillConfig};
+use dte_alpha::lin::{ModelKind, RidgeModel};
+use dte_pricing::{p_fill, PFillConfig, PFillModel};
 use proptest::prelude::*;
 
 fn cases() -> u32 {
@@ -71,4 +75,100 @@ fn pfill_config_default_is_contract_value() {
     // reference curve at the default k
     assert_eq!(p_fill(0.0, PFillConfig::default().k_decay), 1.0);
     assert!((p_fill(2.0, 0.5) - (-1.0f64).exp()).abs() < 1e-15);
+}
+
+// ---------------------------------------------------------------------------
+// Stage I — the calibrated PFillModel wrapper.
+// ---------------------------------------------------------------------------
+
+/// Hand-built logistic model with identity standardization: `score = c +
+/// Σ w_j·x_j` (the stored mean/std pass the row through untouched).
+fn logistic_model(weights: &[f64], intercept: f64) -> RidgeModel {
+    RidgeModel {
+        weights: weights.to_vec(),
+        intercept,
+        col_mean: vec![0.0; weights.len()],
+        col_std: vec![1.0; weights.len()],
+        kind: ModelKind::Logistic,
+    }
+}
+
+/// Monotone gate: proba is non-decreasing in the linear score over a
+/// dense grid (flat plateaus included — sigmoid hard-clamps at |score| > 8).
+#[test]
+fn pfill_model_proba_monotone_non_decreasing_in_score() {
+    let m = PFillModel::from_model(logistic_model(&[1.0, 0.5], -0.25)).expect("logistic");
+    let grid: Vec<f64> = (-120..=120).map(|k| k as f64 * 0.25).collect();
+    let mut prev = -1.0;
+    for s in &grid {
+        let p = m.predict_proba(&[*s, 0.0]);
+        assert!(p >= prev, "proba decreased at score {s}: {p} < {prev}");
+        prev = p;
+    }
+    // With w = 1 the score equals the first coordinate exactly — the grid
+    // must cover the sigmoid's full dynamic range (both plateaus).
+    assert_eq!(prev, 1.0, "high-score plateau saturates at exactly 1.0");
+    assert_eq!(
+        m.predict_proba(&[-100.0, 0.0]),
+        0.0,
+        "low-score plateau saturates at exactly 0.0"
+    );
+}
+
+/// Bounds gate: `P ∈ [0, 1]` for arbitrary rows — including extreme and
+/// hostile (NaN/inf feature) inputs; a non-finite score degrades to 0.0.
+#[test]
+fn pfill_model_proba_bounded_and_hostile_total() {
+    let m = PFillModel::from_model(logistic_model(&[2.0, -1.0, 0.5], 0.75)).expect("logistic");
+    for s in [-1e6, -1e3, -30.0, -8.1, 0.0, 8.1, 30.0, 1e3, 1e6] {
+        let p = m.predict_proba(&[s, 0.0, s]);
+        assert!((0.0..=1.0).contains(&p), "p {p} out of [0,1] at {s}");
+        assert!(p.is_finite());
+    }
+    // Hostile rows: NaN / inf features propagate through the linear score
+    // — the wrapper's defensive clamp must degrade them to 0.0, never NaN.
+    assert_eq!(m.predict_proba(&[f64::NAN, 0.0, 1.0]), 0.0);
+    assert_eq!(
+        m.predict_proba(&[f64::INFINITY, 0.0, 1.0]),
+        1.0,
+        "+inf score saturates"
+    );
+    assert_eq!(m.predict_proba(&[f64::NEG_INFINITY, 0.0, 1.0]), 0.0);
+}
+
+/// The wrapper refuses every non-Logistic kind: their `predict` output is
+/// a plain regression score, not a log-odds.
+#[test]
+fn pfill_model_rejects_wrong_kind() {
+    let ridge = RidgeModel {
+        weights: vec![1.0],
+        intercept: 0.0,
+        col_mean: vec![0.0],
+        col_std: vec![1.0],
+        kind: ModelKind::Ridge,
+    };
+    let enet = RidgeModel {
+        kind: ModelKind::ElasticNet,
+        ..ridge.clone()
+    };
+    let huber = RidgeModel {
+        kind: ModelKind::Huber { delta: 0.1 },
+        ..ridge.clone()
+    };
+    for m in [ridge, enet, huber] {
+        assert!(
+            PFillModel::from_model(m).is_err(),
+            "non-logistic kind must be rejected"
+        );
+    }
+    // The Logistic kind itself round-trips through the pinned JSON format;
+    // the stored intercept already carries the Platt correction (doc
+    // convention) — serialization must preserve the calibrated proba.
+    let m = logistic_model(&[0.5, 1.5], -2.3485);
+    let pm = PFillModel::from_model(m.clone()).expect("logistic");
+    let rt = RidgeModel::from_json(&m.to_json().expect("serialize")).expect("round-trip");
+    let pm_rt = PFillModel::from_model(rt).expect("logistic after round-trip");
+    for x in [-3.0, -0.5, 0.0, 1.25, 6.0] {
+        assert_eq!(pm.predict_proba(&[x, 1.0]), pm_rt.predict_proba(&[x, 1.0]));
+    }
 }
