@@ -3,6 +3,17 @@
 //! decoded message at a time; the engine returns ordered
 //! [`FeedItem`]s (market events first, gap markers in sequence order).
 //!
+//! REST recovery is **asynchronous** (review R1): a big Live gap only
+//! RECORDS a request ([`Session::rest_resync`]); the reader thread owns a
+//! worker thread that performs the fetch (a synchronous `ureq` call can
+//! block up to its 5 s timeout — on the reader thread it used to freeze
+//! ping/pong liveness and socket reads for the whole resync) and delivers
+//! the result via [`Session::consume_rest_result`], which applies it
+//! through the same [`Session::apply_rest_snapshot`] path as before.
+//! Deltas arriving during the fetch window are applied normally
+//! (absolute sizes keep the book convergent); the delivered Replace
+//! supersedes them downstream.
+//!
 //! One WS message ⇒ one book `FeedEvent`:
 //! * ≤ 16 updates → inline [`FeedEvent::Book`] (hot path);
 //! * 17+ updates → **one** [`FeedEvent::BookLarge(Box<BookBatch>)`]
@@ -29,7 +40,7 @@ use dte_venue::{FeedItem, SymbolId};
 
 use crate::counters::Counters;
 use crate::parse::{OrderbookMsg, ParsedMessage};
-use crate::snapshot::{SnapshotData, SnapshotSource};
+use crate::snapshot::{SnapshotData, SnapshotError, SnapshotSource};
 use crate::state::{AdapterState, SessionAction};
 
 /// The sync engine for one connection (one symbol).
@@ -47,6 +58,11 @@ pub struct Session {
     /// some WS snapshots omit it). The sequence anchors on the FIRST
     /// delta after such a snapshot — no gap marker is emitted for it.
     seq_unknown: bool,
+    /// A REST recovery fetch was requested and is owed to this session
+    /// (R1: performed on the reader's worker thread). Cleared only by
+    /// [`Session::consume_rest_result`]; further gap windows coalesce
+    /// into the pending request — one fetch in flight at a time.
+    rest_pending: bool,
 }
 
 impl Session {
@@ -67,6 +83,7 @@ impl Session {
             counters: Counters::default(),
             consumer_gone: false,
             seq_unknown: false,
+            rest_pending: false,
         }
     }
 
@@ -315,14 +332,13 @@ impl Session {
             self.counters.gaps_emitted += 1;
             let missing = u - 1 - self.last_u;
             if missing > self.gap_threshold {
-                self.rest_resync(local_ns, out);
+                self.rest_resync();
             }
         }
-        // The REST snapshot may already cover the triggering delta.
-        if u <= self.last_u {
-            self.counters.post_resync_stale_drops += 1;
-            return SessionAction::None;
-        }
+        // The triggering delta applies immediately (absolute sizes keep
+        // the book convergent); the asynchronously delivered Replace
+        // supersedes it downstream (`last_u` never rewinds — the replay
+        // seq policy lives in `apply_rest_snapshot`).
         self.emit_delta(u, d, local_ns, out);
         SessionAction::None
     }
@@ -363,16 +379,42 @@ impl Session {
         self.last_u = u;
     }
 
-    /// REST recovery: fetch a fresh snapshot, emit it as
-    /// `BookLarge(Replace)`, advance `last_u` (never rewind — the replay
-    /// seq policy). Failure keeps the already-emitted gap marker (loud) +
-    /// counter; the next gap retries.
-    fn rest_resync(&mut self, local_ns: i64, out: &mut Vec<FeedItem>) {
-        let Some(src) = self.snapshots.as_ref() else {
+    /// REST recovery REQUEST (R1: the fetch itself moved off the reader
+    /// thread — a synchronous `ureq` call can block up to its 5 s timeout,
+    /// which froze ping/pong liveness and socket reads for the whole
+    /// resync). This only records the request; the reader owns the worker
+    /// thread and delivers the result through
+    /// [`Session::consume_rest_result`]. Failure keeps the already-emitted
+    /// gap marker (loud) + counter; the next gap retries — the retry
+    /// semantics are unchanged, only the timing moved off-thread.
+    fn rest_resync(&mut self) {
+        if self.rest_pending || self.snapshots.is_none() {
+            // One fetch in flight at a time (coalesce further gap windows
+            // into the pending request); no source → markers only.
             return;
-        };
+        }
+        self.rest_pending = true;
         self.counters.rest_resyncs += 1;
-        match src.fetch() {
+    }
+
+    /// Reader seam: is a REST snapshot owed? (Peeked every reader cycle —
+    /// the reader spawns its worker exactly once per request.)
+    pub fn rest_requested(&self) -> bool {
+        self.rest_pending
+    }
+
+    /// Reader seam: deliver the worker's fetch result. `Ok` goes through
+    /// the same [`Session::apply_rest_snapshot`] path the old synchronous
+    /// resync used (identical resulting state); `Err` counts the failure
+    /// and leaves the loud gap marker in place — the next gap retries.
+    pub fn consume_rest_result(
+        &mut self,
+        result: Result<SnapshotData, SnapshotError>,
+        local_ns: i64,
+        out: &mut Vec<FeedItem>,
+    ) {
+        self.rest_pending = false;
+        match result {
             Ok(snap) => self.apply_rest_snapshot(&snap, local_ns, out),
             Err(e) => {
                 self.counters.rest_fetch_failures += 1;

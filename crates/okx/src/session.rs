@@ -199,6 +199,19 @@ impl Session {
                 if checksum_action != SessionAction::None {
                     action = checksum_action;
                 }
+                // N1: a checksum failure means the local book can no
+                // longer be trusted. Leave Live BEFORE the re-subscribe's
+                // fresh snapshot lands: enter Buffering and drop the
+                // buffered deltas so the re-snapshot window never applies
+                // stale deltas to the broken book (no spurious Gaps, no
+                // deltas on unverified state). The triggering message was
+                // already applied above — the checksum is computed over
+                // the post-update merged book (wire order). A TearDown
+                // escalation skips this: the session ends either way.
+                if checksum_action == SessionAction::Resubscribe {
+                    self.state = AdapterState::Buffering;
+                    self.buffer.clear();
+                }
             }
             ParsedMessage::Trades(trades) => {
                 for t in trades {
@@ -794,6 +807,44 @@ mod tests {
         let (_, action) = s.handle_message(ParsedMessage::Books(snapshot(20, 2)), 2);
         assert_eq!(action, SessionAction::None);
         assert_eq!(s.counters().resubscribes, 1);
+    }
+
+    #[test]
+    fn checksum_failure_enters_buffering_with_empty_buffer() {
+        // N1 review gate: on a checksum failure the session returns
+        // Resubscribe but MUST also leave Live — during the re-snapshot
+        // window stale deltas would otherwise keep hitting the broken book
+        // (spurious Gaps / deltas applied to unverified state).
+        // Buffering + empty delta buffer; the fresh snapshot restores Live
+        // per the existing state machine.
+        let mut s = Session::new(&cfg());
+        let _ = s.handle_message(ParsedMessage::Books(snapshot(10, 2)), 0);
+        assert_eq!(s.state(), AdapterState::Live);
+        // Nonzero checksum that cannot match the merged book state.
+        let mut bad = update(11, Some(10), 1);
+        bad.checksum = Some(-12345);
+        let (items, action) = s.handle_message(ParsedMessage::Books(bad), 1);
+        assert_eq!(items.len(), 1, "the triggering update still applies");
+        assert_eq!(action, SessionAction::Resubscribe);
+        assert_eq!(s.state(), AdapterState::Buffering, "re-snapshot window");
+        assert_eq!(s.buffer.len(), 0, "delta buffer cleared for the window");
+        // Deltas arriving during the window are buffered, never applied to
+        // the broken book (no events, no gap markers).
+        let (window, _) = s.handle_message(ParsedMessage::Books(update(105, Some(104), 1)), 2);
+        assert!(window.is_empty(), "window deltas buffer silently");
+        assert_eq!(s.state(), AdapterState::Buffering);
+        // Fresh snapshot: re-anchors, replays (the buffered window delta's
+        // parent 104 predates the new anchor 120 → stale), back to Live.
+        let (items2, action2) = s.handle_message(ParsedMessage::Books(snapshot(120, 2)), 3);
+        assert_eq!(action2, SessionAction::None);
+        assert!(matches!(
+            &items2[0],
+            FeedItem::Market(FeedEvent::BookLarge(b))
+                if b.snapshot == SnapshotKind::Replace && b.seq == 120
+        ));
+        assert_eq!(items2.len(), 1, "window delta predates the new anchor");
+        assert_eq!(s.state(), AdapterState::Live);
+        assert_eq!(s.counters().stale_buffered_updates, 1);
     }
 
     #[test]

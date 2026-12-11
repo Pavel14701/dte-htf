@@ -35,11 +35,12 @@ use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use dte_venue::backoff::sleep_waking_on_shutdown;
 use dte_venue::timesync::MonotonicNs;
 use dte_venue::FeedItem;
 
@@ -126,7 +127,7 @@ pub(crate) fn run(job: ReaderJob) {
                 }
                 attempt += 1;
                 let delay = backoff_delay(job.cfg.backoff_initial, job.cfg.backoff_cap, attempt);
-                backoff_sleep(&job.shutdown, delay);
+                sleep_waking_on_shutdown(&job.shutdown, delay);
                 continue;
             }
         };
@@ -178,7 +179,7 @@ pub(crate) fn run(job: ReaderJob) {
                 }
                 attempt += 1;
                 let delay = backoff_delay(job.cfg.backoff_initial, job.cfg.backoff_cap, attempt);
-                backoff_sleep(&job.shutdown, delay);
+                sleep_waking_on_shutdown(&job.shutdown, delay);
             }
         }
     }
@@ -385,7 +386,12 @@ fn handle_frame(
         }
         Message::Close(_) => Err(tungstenite::Error::ConnectionClosed),
         _ => {
-            write_shared(&job.shared, |s| s.counters.unexpected_frames += 1);
+            // Non-text frame (binary): protocol anomaly on the JSON
+            // channels. Session-owned counter — `flush_shared` mirrors it,
+            // a direct shared write would be clobbered by the next text
+            // frame's mirror (same contract as `note_ping_sent`).
+            session.note_unexpected_frame();
+            flush_shared(job, session);
             Ok(true)
         }
     }
@@ -398,18 +404,6 @@ fn flush_shared(job: &ReaderJob, session: &mut Session) {
         s.state = state;
         s.counters = counters;
     });
-}
-
-/// Backoff sleep that wakes on shutdown (checked in ≤100 ms steps).
-fn backoff_sleep(shutdown: &AtomicBool, delay: Duration) {
-    let deadline = Instant::now() + delay;
-    while !shutdown.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100).min(deadline - now));
-    }
 }
 
 /// Set the socket read timeout through the (possibly TLS-wrapped) stream.

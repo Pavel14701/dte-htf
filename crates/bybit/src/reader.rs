@@ -32,16 +32,24 @@
 //! path (addendum gate, enforced by `parser_never_panics` + review).
 //! Session tear-downs map to `Disconnected{ConnectionLost}` (+ counters
 //! naming the exact cause).
+//!
+//! REST recovery is **asynchronous** (review R1): a big Live gap makes the
+//! session record a fetch request; a dedicated worker thread performs the
+//! `ureq` call (≤ 5 s timeout) and delivers the snapshot over a bounded
+//! one-shot channel — the reader applies it on the next non-throttled
+//! cycle. The reader loop stays fully responsive (pings, reads) for the
+//! whole resync; see `service_rest_fetch`.
 
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{Message, WebSocket};
 
+use dte_venue::backoff::sleep_waking_on_shutdown;
 use dte_venue::timesync::MonotonicNs;
 use dte_venue::FeedItem;
 
@@ -49,7 +57,7 @@ use crate::corpus::CorpusSink;
 use crate::counters::{write_shared, Counters, SharedCell};
 use crate::parse::{parse_frame, ParsedMessage};
 use crate::session::Session;
-use crate::snapshot::SnapshotSource;
+use crate::snapshot::{SnapshotData, SnapshotError, SnapshotSource};
 use crate::state::{backoff_delay, AdapterState, SessionAction, SilenceWatch, WatchVerdict};
 
 /// Idle tick / socket read timeout — bounds every reader cycle so timers,
@@ -100,6 +108,12 @@ enum SessionEnd {
     ConsumerGone,
 }
 
+/// In-flight REST snapshot fetch (R1): the worker's single-shot result
+/// channel. Bounded (`sync_channel(1)`) — the reader polls it with
+/// `try_recv` every cycle (never blocks); the worker publishes with
+/// `try_send` (never parks; a torn-down session discards the result).
+type RestResultRx = std::sync::mpsc::Receiver<Result<SnapshotData, SnapshotError>>;
+
 /// Reader main loop: connect → subscribe → session → backoff → repeat.
 pub(crate) fn run(job: ReaderJob) {
     let clock = MonotonicNs::new();
@@ -129,7 +143,7 @@ pub(crate) fn run(job: ReaderJob) {
                 }
                 attempt += 1;
                 let delay = backoff_delay(job.cfg.backoff_initial, job.cfg.backoff_cap, attempt);
-                backoff_sleep(&job.shutdown, delay);
+                sleep_waking_on_shutdown(&job.shutdown, delay);
                 continue;
             }
         };
@@ -181,7 +195,7 @@ pub(crate) fn run(job: ReaderJob) {
                 }
                 attempt += 1;
                 let delay = backoff_delay(job.cfg.backoff_initial, job.cfg.backoff_cap, attempt);
-                backoff_sleep(&job.shutdown, delay);
+                sleep_waking_on_shutdown(&job.shutdown, delay);
             }
         }
     }
@@ -199,9 +213,24 @@ fn run_session(
     if ws.send(Message::text(job.cfg.subscribe_frame())).is_err() {
         return SessionEnd::Lost;
     }
+    // R1: in-flight REST snapshot fetch (`None` = idle). The fetch runs on
+    // a worker thread (R1 — the synchronous call used to freeze ping/pong
+    // liveness and socket reads for the whole resync); the result lands
+    // here and is applied on the next non-throttled cycle.
+    let mut rest_rx: Option<RestResultRx> = None;
     loop {
         if job.shutdown.load(Ordering::Relaxed) {
             return SessionEnd::Shutdown;
+        }
+
+        // Keep the async REST snapshot pipeline moving every cycle —
+        // spawn the worker when the session requested a fetch, apply the
+        // result when it lands. Skipped while throttled (queue full):
+        // applying would emit into a full queue (parking the reader); the
+        // result simply waits for a non-throttled cycle — pings keep
+        // flowing either way, which is the point of the worker thread.
+        if !queue_full(job) && !service_rest_fetch(job, session, clock, &mut rest_rx) {
+            return SessionEnd::ConsumerGone;
         }
 
         if queue_full(job) {
@@ -376,7 +405,12 @@ fn handle_frame(
         }
         Message::Close(_) => Err(tungstenite::Error::ConnectionClosed),
         _ => {
-            write_shared(&job.shared, |s| s.counters.unexpected_frames += 1);
+            // Non-text frame (binary): protocol anomaly on Bybit's JSON
+            // channels. Session-owned counter — `flush_shared` mirrors it,
+            // a direct shared write would be clobbered by the next text
+            // frame's mirror (same contract as `note_ping_sent`).
+            session.note_unexpected_frame();
+            flush_shared(job, session);
             Ok(true)
         }
     }
@@ -391,16 +425,83 @@ fn flush_shared(job: &ReaderJob, session: &mut Session) {
     });
 }
 
-/// Backoff sleep that wakes on shutdown (checked in ≤100 ms steps).
-fn backoff_sleep(shutdown: &AtomicBool, delay: Duration) {
-    let deadline = Instant::now() + delay;
-    while !shutdown.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= deadline {
-            return;
+/// R1: async REST snapshot pipeline. The fetch runs on a worker thread —
+/// the synchronous `ureq` call (up to its 5 s timeout) used to execute ON
+/// the reader thread, freezing ping/pong liveness and socket reads for
+/// the whole resync.
+///
+/// * `pending == None` && the session requested a fetch → spawn the
+///   worker (bounded result channel, capacity 1 — the worker parks
+///   never; a torn-down session discards the result with the receiver).
+/// * Result available → apply through
+///   [`Session::consume_rest_result`] (the same application path the old
+///   synchronous resync used — identical resulting state), emit, mirror
+///   counters.
+/// * Worker lost without a result (spawn refused / panic — unexpected)
+///   → counted fetch failure; the next gap retries, same semantics as a
+///   failed HTTP call.
+///
+/// `false` = consumer gone (the caller must exit the session loop).
+fn service_rest_fetch(
+    job: &ReaderJob,
+    session: &mut Session,
+    clock: &MonotonicNs,
+    pending: &mut Option<RestResultRx>,
+) -> bool {
+    if pending.is_none() && session.rest_requested() {
+        let src = Arc::clone(&job.snapshots);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let spawned = std::thread::Builder::new()
+            .name("dte-bybit-rest-snapshot".to_string())
+            .spawn(move || {
+                let result = src.fetch();
+                let _ = tx.try_send(result);
+            });
+        match spawned {
+            Ok(_) => *pending = Some(rx),
+            Err(_) => {
+                // Thread spawn refused (resource exhaustion): same
+                // accounting as a failed fetch — the next gap retries.
+                let mut out = Vec::new();
+                session.consume_rest_result(
+                    Err(SnapshotError::Transport("worker spawn failed".into())),
+                    clock.now_ns(),
+                    &mut out,
+                );
+                flush_shared(job, session);
+                return true;
+            }
         }
-        std::thread::sleep(Duration::from_millis(100).min(deadline - now));
     }
+    let Some(rx) = pending.as_ref() else {
+        return true; // nothing requested, nothing in flight
+    };
+    let mut out = Vec::new();
+    match rx.try_recv() {
+        Ok(result) => {
+            *pending = None;
+            session.consume_rest_result(result, clock.now_ns(), &mut out);
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => return true, // still in flight
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            // Worker died without delivering (panic) — count it, retry on
+            // the next gap.
+            *pending = None;
+            session.consume_rest_result(
+                Err(SnapshotError::Transport("snapshot worker lost".into())),
+                clock.now_ns(),
+                &mut out,
+            );
+        }
+    }
+    for item in out {
+        if !emit(job, item) {
+            session.mark_consumer_gone();
+            return false;
+        }
+    }
+    flush_shared(job, session);
+    true
 }
 
 /// Set the socket read timeout through the (possibly TLS-wrapped) stream.

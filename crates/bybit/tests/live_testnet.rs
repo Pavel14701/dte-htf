@@ -283,7 +283,7 @@ fn dump_corpus() {
     let rest = RestSnapshot::new("https://api-testnet.bybit.com", "BTCUSDT");
     match rest.fetch_raw() {
         Ok(body) => {
-            let sink = dte_bybit::CorpusSink::new(dir.clone(), max).expect("sink");
+            let sink = dte_bybit::CorpusSink::new(dir.clone(), "bybit", max).expect("sink");
             assert!(sink.write("rest", &body));
             eprintln!("[corpus] REST snapshot stored ({} bytes)", body.len());
         }

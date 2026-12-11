@@ -199,6 +199,66 @@ fn reader_end_to_end_local_server() {
 }
 
 #[test]
+fn unexpected_non_text_frame_counter_survives_flush() {
+    // C4 review gate: a non-text (binary) frame on OKX's JSON channels is a
+    // protocol anomaly — counted. The count must live in the SESSION
+    // (`note_unexpected_frame`) so the next text frame's `flush_shared`
+    // mirror carries it; a direct SharedCell write would be clobbered back
+    // to 0 by that mirror (lost telemetry).
+    let snap_text = include_str!("fixtures/books_snapshot.json").to_string();
+    let delta_text = include_str!("fixtures/books_update_small.json").to_string();
+
+    let port = spawn_server(move |mut ws| {
+        let sub = next_text(&mut ws, Instant::now() + Duration::from_secs(5));
+        assert!(sub.contains("\"op\":\"subscribe\""), "got {sub}");
+        // 1. Non-text frame: counted, never silently ignored.
+        ws.send(Message::Binary(vec![0xDE, 0xAD, 0xBE, 0xEF]))
+            .expect("send binary frame");
+        // 2. Valid text frames afterwards: their counter mirrors must NOT
+        //    reset unexpected_frames.
+        ws.send(Message::text(snap_text)).expect("send snapshot");
+        ws.send(Message::text(delta_text)).expect("send delta");
+        // Hold the session open while the client drains and latches the
+        // counter, then close.
+        thread::sleep(Duration::from_millis(800));
+        ws.close(None).expect("close");
+        ws.flush().expect("flush close");
+    });
+
+    let mut feed = OkxFeed::connect(cfg_local(port)).expect("connect");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut saw_replace = false;
+    let mut saw_delta = false;
+    while Instant::now() < deadline && !(saw_replace && saw_delta) {
+        match feed.poll() {
+            Some(FeedItem::Market(FeedEvent::BookLarge(_))) => saw_replace = true,
+            Some(FeedItem::Market(FeedEvent::Book(_))) => saw_delta = true,
+            Some(FeedItem::Disconnected { .. }) => break,
+            Some(_) => {}
+            None => thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    assert!(saw_replace && saw_delta, "text frames must still flow");
+    // The counter must equal 1 AFTER the text frames were mirrored: a
+    // direct shared write is zeroed by the next `flush_shared` (the bug);
+    // the session-owned count survives it (the fix).
+    let mut unexpected = 0;
+    let cdeadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < cdeadline {
+        unexpected = feed.counters().unexpected_frames;
+        if unexpected == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        unexpected, 1,
+        "unexpected_frames must survive the text-frame counter flush"
+    );
+    drop(feed);
+}
+
+#[test]
 fn backpressure_full_queue_no_drops_liveness() {
     const FLOOD: u64 = 160;
     const PAUSE_AFTER: usize = 40;

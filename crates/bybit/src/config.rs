@@ -70,6 +70,10 @@ pub struct BybitConfig {
     /// Test hook: override the WS URL (plain `ws://` local server for
     /// offline reader tests). `None` → endpoint derived from `testnet`.
     pub ws_url_override: Option<String>,
+    /// Test hook: override the REST base URL (plain `http://` local server
+    /// for offline resync tests — mirrors `ws_url_override`). `None` →
+    /// endpoint derived from `testnet`.
+    pub rest_base_override: Option<String>,
 }
 
 impl BybitConfig {
@@ -90,6 +94,7 @@ impl BybitConfig {
             corpus_dir: None,
             corpus_max: 200,
             ws_url_override: None,
+            rest_base_override: None,
         }
     }
 
@@ -109,10 +114,15 @@ impl BybitConfig {
 
     /// Resolved REST base URL.
     pub fn rest_base(&self) -> &str {
-        if self.testnet {
-            REST_TESTNET
-        } else {
-            REST_PROD
+        match &self.rest_base_override {
+            Some(base) => base,
+            None => {
+                if self.testnet {
+                    REST_TESTNET
+                } else {
+                    REST_PROD
+                }
+            }
         }
     }
 

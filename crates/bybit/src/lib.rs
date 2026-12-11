@@ -108,7 +108,7 @@ impl BybitFeed {
         cfg.validate()?;
         let (tx, rx) = sync_channel::<FeedItem>(cfg.ws_queue_capacity);
         let corpus = match &cfg.corpus_dir {
-            Some(dir) => match CorpusSink::new(dir.clone(), cfg.corpus_max) {
+            Some(dir) => match CorpusSink::new(dir.clone(), "bybit", cfg.corpus_max) {
                 Ok(sink) => Some(Arc::new(sink)),
                 Err(e) => return Err(BybitError::Corpus(e)),
             },

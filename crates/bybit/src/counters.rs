@@ -41,6 +41,12 @@ pub struct Counters {
     pub non_monotonic_u: u64,
     /// Deltas dropped right after a REST resync because the fresh snapshot
     /// already covers them (`u <= rest.u`).
+    ///
+    /// Reserved since R1 (async REST recovery): the fetch no longer blocks
+    /// the reader inside the gap window, so deltas arriving during the
+    /// window are applied (the delivered Replace supersedes them) instead
+    /// of being dropped — nothing increments this today. Kept for counter
+    /// surface stability.
     pub post_resync_stale_drops: u64,
     /// `FeedItem::Gap` markers emitted (Buffering replay + Live windows).
     pub gaps_emitted: u64,
