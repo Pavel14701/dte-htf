@@ -20,7 +20,11 @@
 //!
 //! The sibling test [`gate_pbo_cscv_sweep`] reuses this harness for the
 //! honest multi-config CSCV PBO (plan II.2.3: ≥ 5–10 configs; acceptance
-//! caveat №2: the old PBO = 0.9 on 3 configs was noise).
+//! caveat №2: the old PBO = 0.9 on 3 configs was noise). The sibling test
+//! [`gate_huber_vs_ridge`] (Stage G, plan II.2.9 step 2) reuses the same
+//! harness to compare per-fold **Huber** M-estimator fits against the
+//! committed Ridge fits on a max-drawdown gate (PRINTED verdict, never
+//! asserted).
 
 use dte_alpha::extract_archive::extract_archive;
 use dte_alpha::features::{label_rows, FeatureConfig, FeatureExtractor, FeatureRow};
@@ -41,6 +45,11 @@ const POSITION_CAP_RAW: i64 = 20_000; // 0.02 coin
 /// BTCUSDT 0.10, ETHUSDT 0.01, SOLUSDT 0.01. Each symbol runs the full
 /// pipeline separately; per-second OOS series are pooled portfolio-style.
 const SYMBOLS: [(&str, i64); 3] = [("sym1", 1000), ("sym2", 100), ("sym3", 100)];
+
+/// One fold's OOS spec: (test_start_ms, test_end_ms, model). The Ridge and
+/// Huber sets from [`extract_and_fit`] share this shape (both are the same
+/// `RidgeModel` type, only `kind` differs — identical linear `predict`).
+type FoldSpecs = Vec<(i64, i64, RidgeModel)>;
 
 /// Signal → quote geometry: fair = mid + alpha·signal·delta_raw; both
 /// quotes straddle fair at ±DELTA_TICKS. alpha = 0 reproduces the naive
@@ -358,15 +367,21 @@ fn sym_files(root: &std::path::Path, sym_dir: &str) -> Vec<PathBuf> {
 
 /// One symbol's shared pipeline stage: extraction → labels → purged
 /// walk-forward folds → per-fold Ridge models. Returns the OOS fold specs
-/// (test-start ms, test-end ms, model), the labeled-row count and the
-/// raw event count. `t0` is the sweep clock for the progress line.
+/// (test-start ms, test-end ms, model) **twice** — Ridge first (Stage G,
+/// bit-compatibility: the Ridge construction order/values are untouched, so
+/// the committed `gate_ridge_oos_after_fees` control numbers stay
+/// bit-identical), then the Huber M-estimator set on the SAME design
+/// matrices (`fit_huber(..., lambda 1.0, delta None → auto 1.4826·MAD,
+/// 25 IRLS sweeps, tol 1e-9)`) — plus the labeled-row count and the raw
+/// event count. `t0` is the sweep clock for the progress line.
 fn extract_and_fit(
     files: &[PathBuf],
     tick_raw: i64,
     horizon_ms: i64,
     wf: WfConfig,
     t0: std::time::Instant,
-) -> (Vec<(i64, i64, RidgeModel)>, usize, u64) {
+) -> (FoldSpecs, FoldSpecs, usize, u64) {
+    // (Ridge — committed control path, Huber — Stage G, labeled rows, events)
     let fcfg = sym_fcfg(tick_raw);
     let extraction = extract_archive(files, &fcfg).expect("archive extraction");
     println!(
@@ -388,7 +403,8 @@ fn extract_and_fit(
     drop(extraction); // free the unlabeled row matrix before the sim passes
 
     let folds = purged_walk_forward(&labeled, wf);
-    let mut fold_specs: Vec<(i64, i64, RidgeModel)> = Vec::new();
+    let mut fold_specs: FoldSpecs = Vec::new();
+    let mut huber_specs: FoldSpecs = Vec::new();
     for fold in &folds {
         let mut x = Vec::new();
         let mut y = Vec::new();
@@ -402,9 +418,50 @@ fn extract_and_fit(
         let s = labeled[fold.test_idx[0]].ts_ms;
         let e = labeled[*fold.test_idx.last().unwrap()].ts_ms + horizon_ms;
         fold_specs.push((s, e, model));
+        // STAGE G: Huber M-estimator on the SAME design matrix (identical
+        // x, y, n) — δ auto-derived from the initial Ridge residuals
+        // (1.4826·MAD, 1e-4 floor), 25 IRLS sweeps, tol 1e-9. Fits are
+        // single-threaded pure functions, so inserting this after the
+        // Ridge fit cannot change the Ridge coefficients.
+        let huber = RidgeModel::fit_huber(
+            &x,
+            &y,
+            n,
+            dte_alpha::features::N_FEATURES,
+            1.0,
+            None,
+            25,
+            1e-9,
+        );
+        huber_specs.push((s, e, huber));
+        // Mechanical determinism probe (fold 0 only): refit both models on
+        // the same inputs and require bit-identical results — no RNG
+        // anywhere in either fit path.
+        if fold_specs.len() == 1 {
+            assert_eq!(
+                RidgeModel::fit_ridge(&x, &y, n, dte_alpha::features::N_FEATURES, 1.0),
+                fold_specs[0].2,
+                "ridge refit must be bit-identical"
+            );
+            assert_eq!(
+                RidgeModel::fit_huber(
+                    &x,
+                    &y,
+                    n,
+                    dte_alpha::features::N_FEATURES,
+                    1.0,
+                    None,
+                    25,
+                    1e-9
+                ),
+                huber_specs[0].2,
+                "huber refit must be bit-identical"
+            );
+        }
     }
     assert!(!fold_specs.is_empty(), "no OOS folds");
-    (fold_specs, n_labeled, events_read)
+    assert_eq!(huber_specs.len(), fold_specs.len());
+    (fold_specs, huber_specs, n_labeled, events_read)
 }
 
 #[test]
@@ -440,7 +497,10 @@ fn gate_ridge_oos_after_fees() {
     for (sym_dir, tick_raw) in SYMBOLS {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (fold_specs, n_labeled, events) = extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
+        // Stage G: the Huber spec set is built by the shared harness but
+        // this committed control gate stays Ridge-only (bit-compatibility).
+        let (fold_specs, _huber_specs, n_labeled, events) =
+            extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         total_events += events;
         total_labeled += n_labeled;
         total_folds += fold_specs.len();
@@ -679,7 +739,8 @@ fn gate_pbo_cscv_sweep() {
     for &(sym_dir, tick_raw) in SYMBOLS.iter() {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (fold_specs, n_labeled, events) = extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
+        let (fold_specs, _huber_specs, n_labeled, events) =
+            extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         total_events += events;
         total_labeled += n_labeled;
         total_folds += fold_specs.len();
@@ -843,4 +904,428 @@ fn gate_pbo_cscv_sweep() {
         "sweep must move behavior (a1 vs prod_a2 digests)"
     );
     assert!((0.0..=1.0).contains(&pbo9) && (0.0..=1.0).contains(&pbo10));
+}
+
+/// --- Stage G (plan II.2.9 step 2): Huber-vs-Ridge comparison metrics ---
+///
+/// Units: the per-second PnL series ([`per_second_pnl`]) is in **raw quote
+/// units** (1e-10 quote each — the sim's money accumulator domain, x2-mid
+/// equity halved). USDT conversion: `raw_quote / [`RAW_QUOTE_PER_USDT`]`.
+const RAW_QUOTE_PER_USDT: f64 = 1.0e10;
+
+/// Max drawdown of a per-second PnL series: peak-to-trough on cumulative
+/// equity. Exact formula — the series holds per-second equity
+/// *differences*, so cumulative equity is the running sum
+/// `E_0 = pnl_0; E_i = E_{i−1} + pnl_i` (relative to the series start; a
+/// pooled series is the portfolio-style concatenation of the per-symbol
+/// truncated series, exactly the input the gate's Sharpe consumes, so the
+/// cumulative curve is cumulative portfolio PnL). Drawdown at i:
+/// `DD_i = (max_{j ≤ i} E_j) − E_i`; result `maxDD = max_i DD_i ≥ 0`, in
+/// the series' native raw-quote units. No diff ever straddles an OOS
+/// window boundary (`per_second_pnl` windows(2) inside each window only).
+fn max_drawdown(series: &[f64]) -> f64 {
+    let mut cum = 0.0_f64;
+    let mut peak = f64::NEG_INFINITY;
+    let mut dd = 0.0_f64;
+    for &p in series {
+        cum += p;
+        if cum > peak {
+            peak = cum;
+        }
+        let d = peak - cum;
+        if d > dd {
+            dd = d;
+        }
+    }
+    dd
+}
+
+/// Profit Factor over a per-second PnL series: gross profit / |gross loss|
+/// = `Σ{pnl > 0} / |Σ{pnl < 0}|` (fees are already inside the series). No
+/// losing seconds → `f64::INFINITY` (printed "inf" by `{:?}`-style float
+/// formatting).
+fn profit_factor(series: &[f64]) -> f64 {
+    let gross_profit: f64 = series.iter().filter(|v| **v > 0.0).sum();
+    let gross_loss: f64 = series.iter().filter(|v| **v < 0.0).sum();
+    if gross_loss == 0.0 {
+        f64::INFINITY
+    } else {
+        gross_profit / gross_loss.abs()
+    }
+}
+
+/// 99 % VaR / CVaR on the per-second PnL distribution — nearest-rank tail,
+/// mirroring `cvar5` in `crates/strategy/tests/stress/monte_carlo.rs` with
+/// the 5 % → 1 % replacement: sort ascending, `k = max(1, ⌈0.01·N⌉)`;
+/// `VaR₉₉ = sorted[k−1]` (the k-th smallest outcome — the tail boundary,
+/// nearest-rank percentile at 1 %) and `CVaR₉₉ = mean(sorted[..k])` (the
+/// expected shortfall — mean of the k smallest outcomes, ties included).
+/// Both are **signed PnL values** (negative = loss), raw-quote units.
+fn var_cvar99(series: &[f64]) -> (f64, f64) {
+    let mut sorted = series.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let n = sorted.len();
+    assert!(n > 0, "VaR99 over an empty distribution");
+    let k = (((n as f64) * 0.01).ceil() as usize).clamp(1, n);
+    let var99 = sorted[k - 1];
+    let cvar99 = sorted[..k].iter().sum::<f64>() / k as f64;
+    (var99, cvar99)
+}
+
+/// Worst realized single-trade (round-trip) loss, FIFO-matched from
+/// `SimReport.fills`. Matching rule (documented): fills arrive in stream
+/// order (sim guarantee); keep an open-lot FIFO queue — a fill on the same
+/// sign as the front lot (or into an empty queue) opens a lot
+/// `(sign, qty, price, fee)`; an opposite-sign fill closes the OLDEST lots
+/// first, possibly splitting across several lots, with any remainder
+/// opening a new lot of the closing sign (position flip). Every matched
+/// chunk of `m` units realizes
+/// `s_open·(p_close − p_open)·m − fee_open·m/q_open − fee_close·m/q_close`
+/// (`s_open` = +1 long / −1 short; both legs' maker fees pro-rated by
+/// quantity; the signed price core is i128-exact before the f64 fee
+/// split). Each chunk is one realized round-trip segment; a "flat position
+/// segment" boundary is exactly where the lot queue empties. Returns the
+/// worst (most negative) chunk PnL, `0.0` if nothing lost money. One sim
+/// run = one symbol = one flat-start lifecycle, so matching never crosses
+/// symbols; pooled figures take the worst across the per-symbol runs.
+fn fifo_worst_round_trip_loss(fills: &[dte_backtester::FillRecord]) -> f64 {
+    struct Lot {
+        sign: i64,     // +1 long lot, -1 short lot
+        qty_rem: i64,  // still-open quantity
+        qty_open: i64, // original lot quantity (fee pro-rata base)
+        price: i64,    // entry price (raw)
+        fee: i128,     // entry-leg fee (raw quote, ≥ 0)
+    }
+    let mut queue: std::collections::VecDeque<Lot> = std::collections::VecDeque::new();
+    let mut worst = 0.0_f64;
+    for f in fills {
+        let sign: i64 = match f.side {
+            Side::Bid => 1,
+            Side::Ask => -1,
+        };
+        let mut remaining = f.qty_raw;
+        while remaining > 0 {
+            let Some(lot) = queue.front_mut() else {
+                break;
+            };
+            let m = remaining.min(lot.qty_rem);
+            // Signed price core in exact integer arithmetic (≤ ~1e14, well
+            // inside both i128 and f64 2^53 exactness).
+            let core = i128::from(lot.sign) * i128::from(f.price_raw - lot.price) * i128::from(m);
+            let fee_open = lot.fee as f64 * m as f64 / lot.qty_open as f64;
+            let fee_close = f.fee_raw_quote as f64 * m as f64 / f.qty_raw as f64;
+            let chunk = core as f64 - fee_open - fee_close;
+            worst = worst.min(chunk);
+            lot.qty_rem -= m;
+            remaining -= m;
+            if lot.qty_rem == 0 {
+                queue.pop_front();
+            }
+        }
+        if remaining > 0 {
+            queue.push_back(Lot {
+                sign,
+                qty_rem: remaining,
+                qty_open: remaining,
+                price: f.price_raw,
+                fee: f.fee_raw_quote,
+            });
+        }
+    }
+    worst
+}
+
+/// One symbol's comparison-table inputs (Stage G): per-second OOS series
+/// per model (already truncated to the symbol's shortest compared length),
+/// fill counts, and worst FIFO-matched round-trip losses (raw quote units).
+struct SymRow {
+    sym: String,
+    ridge: Vec<f64>,
+    huber: Vec<f64>,
+    fills_ridge: usize,
+    fills_huber: usize,
+    rt_ridge: f64,
+    rt_huber: f64,
+}
+
+/// PROJECT GATE supplement (plan II.2.9 step 2, Stage G): Huber-vs-Ridge
+/// drawdown gate on the FULL PROD archive. Per symbol: the shared
+/// extraction/labeling/purged-walk-forward pass now fits BOTH model sets
+/// ([`extract_and_fit`]); the SAME α2-prod quoter runs once per model set
+/// (identical geometry, fees, slicing and pooling as
+/// [`gate_ridge_oos_after_fees`]) plus the flat baseline for the bootstrap.
+/// Reported per model, per symbol AND pooled: Sharpe (per-second,
+/// annualized — existing convention), max drawdown on cumulative per-second
+/// equity ([`max_drawdown`]), Profit Factor ([`profit_factor`]), VaR₉₉ /
+/// CVaR₉₉ ([`var_cvar99`]), worst FIFO-matched single-trade loss
+/// ([`fifo_worst_round_trip_loss`]), and block-bootstrap p(model ≤
+/// baseline) with the control gate's seed (0xD7E, block 60, 2000 iters).
+///
+/// The **DD GATE verdict is PRINTED, never asserted**: PASS iff
+/// maxDD(huber) ≤ maxDD(ridge) on the POOLED series. Mechanical asserts
+/// only: fold-fit determinism (inside [`extract_and_fit`]), pooled lengths
+/// equal, fills > 10 per model — plus the CONTROL CHECK pinning the Ridge
+/// α2 pooled Sharpe/fills to the committed values (11.145 / 285), proving
+/// the Stage-G harness changes left the Ridge path bit-identical.
+///
+/// ```sh
+/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/live" \
+///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_huber_vs_ridge
+/// ```
+/// (run from `crates/alpha`).
+#[test]
+#[ignore = "Huber-vs-Ridge DD gate — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+fn gate_huber_vs_ridge() {
+    let t0 = std::time::Instant::now();
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+    );
+    let horizon_ms = 250;
+    let wf = WfConfig {
+        train_rows: 60_000,
+        test_rows: 10_000,
+        embargo_ms: 500,
+        label_horizon_ms: horizon_ms,
+    };
+    let sim_cfg = SimConfig::default();
+
+    // Pooled (portfolio) per-second OOS series; per-symbol truncation to
+    // the shortest compared series keeps pooled columns aligned — identical
+    // to the control gate's pooling.
+    let mut pooled_ridge: Vec<f64> = Vec::new();
+    let mut pooled_huber: Vec<f64> = Vec::new();
+    let mut pooled_base: Vec<f64> = Vec::new();
+    let (mut fills_ridge, mut fills_huber) = (0usize, 0usize);
+    // Per-symbol table rows ([`SymRow`]; series already truncated to this
+    // symbol's shortest compared length).
+    let mut sym_rows: Vec<SymRow> = Vec::new();
+
+    for (sym_dir, tick_raw) in SYMBOLS {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        let (ridge_specs, huber_specs, _n_labeled, _events) =
+            extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
+        let windows_r: Vec<(i64, i64)> = ridge_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let windows_h: Vec<(i64, i64)> = huber_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        // Mechanical: both model sets must share the exact fold windows.
+        assert_eq!(windows_r, windows_h, "ridge/huber fold windows diverged");
+        let windows = windows_r;
+        println!(
+            "  folds: {} ({} rows/fold), t={:?}",
+            ridge_specs.len(),
+            wf.test_rows,
+            t0.elapsed()
+        );
+        let offset_ms = cal_offset_ms(&files);
+        println!("  time-domain offset: {offset_ms} ms (exchange → sim/local)");
+
+        let mk = |specs: &[(i64, i64, RidgeModel)]| {
+            SignalQuoter::new(
+                QuoterCfg::prod(2.0),
+                sym_fcfg(tick_raw),
+                specs
+                    .iter()
+                    .map(|(s, e, m)| (s + offset_ms, e + offset_ms, m.clone()))
+                    .collect(),
+            )
+        };
+        let run_with = |specs: &[(i64, i64, RidgeModel)]| -> dte_backtester::SimReport {
+            let mut s = mk(specs);
+            dte_backtester::run_archive(&files, &mut s, &sim_cfg).expect("sim runs")
+        };
+
+        let rep_ridge = run_with(&ridge_specs);
+        println!(
+            "  ridge α2: fills={}, fees={}, t={:?}",
+            rep_ridge.fills.len(),
+            rep_ridge.fees_total_raw,
+            t0.elapsed()
+        );
+        let rep_huber = run_with(&huber_specs);
+        println!(
+            "  huber α2: fills={}, fees={}, t={:?}",
+            rep_huber.fills.len(),
+            rep_huber.fees_total_raw,
+            t0.elapsed()
+        );
+        let rep_base = run_with_flat(&files, &sim_cfg);
+        assert_eq!(rep_base.fills.len(), 0, "baseline must not fill");
+
+        // --- per-second series inside OOS windows (same slicing as the
+        // control gate) ---
+        let series_ridge = per_second_pnl(&rep_ridge, &windows);
+        let series_huber = per_second_pnl(&rep_huber, &windows);
+        let series_base = per_second_pnl(&rep_base, &windows);
+
+        // Per-symbol alignment: truncate to the shortest of the compared
+        // series before pooling (control-gate convention).
+        let n = series_ridge
+            .len()
+            .min(series_huber.len())
+            .min(series_base.len());
+        assert!(n > 0, "{sym_dir}: empty per-second series");
+
+        // Worst realized round trip per model (this symbol's fills only —
+        // one sim = one symbol lifecycle).
+        let rt_ridge = fifo_worst_round_trip_loss(&rep_ridge.fills);
+        let rt_huber = fifo_worst_round_trip_loss(&rep_huber.fills);
+
+        pooled_ridge.extend_from_slice(&series_ridge[..n]);
+        pooled_huber.extend_from_slice(&series_huber[..n]);
+        pooled_base.extend_from_slice(&series_base[..n]);
+        fills_ridge += rep_ridge.fills.len();
+        fills_huber += rep_huber.fills.len();
+        sym_rows.push(SymRow {
+            sym: sym_dir.to_string(),
+            ridge: series_ridge[..n].to_vec(),
+            huber: series_huber[..n].to_vec(),
+            fills_ridge: rep_ridge.fills.len(),
+            fills_huber: rep_huber.fills.len(),
+            rt_ridge,
+            rt_huber,
+        });
+    }
+
+    // --- pooled (3-symbol portfolio) statistics ---
+    let s_ridge = sharpe(&pooled_ridge); // control-check pinned below
+    let dd_ridge = max_drawdown(&pooled_ridge);
+    let dd_huber = max_drawdown(&pooled_huber);
+    let pf_ridge = profit_factor(&pooled_ridge);
+    let pf_huber = profit_factor(&pooled_huber);
+    let (_, cvar_ridge) = var_cvar99(&pooled_ridge);
+    let (_, cvar_huber) = var_cvar99(&pooled_huber);
+    let rt_ridge_pooled = sym_rows
+        .iter()
+        .map(|r| r.rt_ridge)
+        .fold(f64::INFINITY, f64::min);
+    let rt_huber_pooled = sym_rows
+        .iter()
+        .map(|r| r.rt_huber)
+        .fold(f64::INFINITY, f64::min);
+    let p_huber = block_bootstrap_pvalue(&pooled_huber, &pooled_base, 60, 2000, 0xD7E);
+    let p_ridge = block_bootstrap_pvalue(&pooled_ridge, &pooled_base, 60, 2000, 0xD7E);
+
+    // Comparison table: per symbol AND pooled, raw-quote money converted
+    // to USDT (÷ 1e10). PF prints "inf" when a model has no losing second.
+    let header = |title: &str| {
+        println!("{title}");
+        println!(
+            "{:<15} {:>8} {:>12} {:>8} {:>12} {:>12} {:>14} {:>10} {:>7}",
+            "model",
+            "sharpe",
+            "maxDD(USDT)",
+            "PF",
+            "VaR99(USDT)",
+            "CVaR99(USDT)",
+            "worstRT(raw)",
+            "worstRT",
+            "fills"
+        );
+    };
+    let row = |name: &str, series: &[f64], fills: usize, worst_rt: f64| {
+        let (v99, c99) = var_cvar99(series);
+        println!(
+            "{:<15} {:>8.3} {:>12.4} {:>8.2} {:>12.4} {:>12.4} {:>14.3e} {:>10.4} {:>7}",
+            name,
+            sharpe(series),
+            max_drawdown(series) / RAW_QUOTE_PER_USDT,
+            profit_factor(series),
+            v99 / RAW_QUOTE_PER_USDT,
+            c99 / RAW_QUOTE_PER_USDT,
+            worst_rt,
+            worst_rt / RAW_QUOTE_PER_USDT,
+            fills,
+        );
+    };
+
+    println!("=== HUBER vs RIDGE (α2 prod, after fees, per symbol) ===");
+    for r in &sym_rows {
+        header(&format!(
+            "--- {} (per-second OOS series, truncated) ---",
+            r.sym
+        ));
+        row(
+            &format!("{} ridge", r.sym),
+            &r.ridge,
+            r.fills_ridge,
+            r.rt_ridge,
+        );
+        row(
+            &format!("{} huber", r.sym),
+            &r.huber,
+            r.fills_huber,
+            r.rt_huber,
+        );
+    }
+    println!("=== HUBER vs RIDGE (α2 prod, after fees, POOLED 3 symbols) ===");
+    header("--- pooled (portfolio, truncate-to-shortest pooling) ---");
+    row(
+        "ridge (control)",
+        &pooled_ridge,
+        fills_ridge,
+        rt_ridge_pooled,
+    );
+    row(
+        "huber (stage G)",
+        &pooled_huber,
+        fills_huber,
+        rt_huber_pooled,
+    );
+    println!(
+        "bootstrap p(huber ≤ base) = {p_huber:.4}   (ridge reference: {p_ridge:.4}; block 60, 2000 iters, seed 0xD7E)"
+    );
+
+    // DD GATE verdict — PRINTED, never asserted (plan II.2.9 step 2).
+    let pass = dd_huber <= dd_ridge;
+    println!(
+        "DD GATE (II.2.9 step 2): {} — maxDD(huber) {:.4} vs maxDD(ridge) {:.4} USDT (pooled per-second equity, cum-PnL peak-to-trough)",
+        if pass { "PASS" } else { "FAIL" },
+        dd_huber / RAW_QUOTE_PER_USDT,
+        dd_ridge / RAW_QUOTE_PER_USDT,
+    );
+    if !pass && (pf_huber > pf_ridge || cvar_huber > cvar_ridge) {
+        // Review asked to surface this explicitly: DD gate failed but the
+        // robust fit shows a better loss shape → candidate for reiteration.
+        println!(
+            "candidate-for-reiteration note: Huber fails the DD gate but shows better {} — PF {:.3} vs {:.3} (higher better), CVaR99 {:.4} vs {:.4} USDT (less negative better)",
+            if pf_huber > pf_ridge && cvar_huber > cvar_ridge {
+                "PF AND CVaR99"
+            } else if pf_huber > pf_ridge {
+                "PF"
+            } else {
+                "CVaR99"
+            },
+            pf_huber,
+            pf_ridge,
+            cvar_huber / RAW_QUOTE_PER_USDT,
+            cvar_ridge / RAW_QUOTE_PER_USDT,
+        );
+    }
+    println!("total gate runtime: {:?}", t0.elapsed());
+
+    // Mechanical asserts only (the DD verdict is reported above).
+    assert_eq!(
+        pooled_ridge.len(),
+        pooled_huber.len(),
+        "pooled ridge/huber lengths must match"
+    );
+    assert_eq!(
+        pooled_ridge.len(),
+        pooled_base.len(),
+        "pooled ridge/baseline lengths must match"
+    );
+    assert!(fills_ridge > 10, "ridge quoting never engaged");
+    assert!(fills_huber > 10, "huber quoting never engaged");
+    // CONTROL CHECK: the Ridge α2 path must still reproduce the committed
+    // gate numbers exactly (pooled Sharpe +11.145 at the 3-dp print
+    // precision, 285 pooled fills) — proof the Stage-G harness changes left
+    // the Ridge path bit-identical.
+    assert_eq!(
+        fills_ridge, 285,
+        "control: committed Ridge α2 pooled fills changed"
+    );
+    assert!(
+        (s_ridge - 11.145).abs() < 5e-4,
+        "control: committed Ridge α2 pooled Sharpe 11.145, got {s_ridge}"
+    );
 }
