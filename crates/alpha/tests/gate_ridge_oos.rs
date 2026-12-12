@@ -2394,12 +2394,19 @@ fn shuffled_y(y: &[f64], seed: u64) -> Vec<f64> {
 /// edge from noise. A Ridge model fitted on PERMUTED labels — pure noise
 /// relative to the future, identical features / purged-WF / quoter /
 /// fee plumbing — runs the full prod quoter pass per symbol.
-/// Honesty criterion (printed verdict + mechanical asserts):
-/// * bootstrap p(noise ≤ base) > 0.05 — noise is NOT significantly
-///   profitable;
-/// * |Sharpe(noise)| < 3.0 — loose tripwire against gross artifacts.
-/// If either fails, the simulator still has a bug and every downstream
-/// number is untrustworthy (the 2026-12-11 +11.145 taught us why).
+///
+/// Honesty criterion (printed verdict + mechanical assert): bootstrap
+/// p(noise ≤ base) > 0.05 — noise is NOT significantly profitable. A raw
+/// Sharpe of noise additionally gets a per-symbol trend-drift
+/// decomposition (terminal inventory × mid move): an inventory-holding
+/// strategy on a trending window collects directional drift WITHOUT any
+/// simulator bug, so a raw |Sharpe| tripwire would conflate the two —
+/// the drift is reported, and a position-neutral capture Sharpe is the
+/// proper instrument (rework-plan item).
+///
+/// If the criterion fails, the simulator still manufactures edge from
+/// noise and every downstream number is untrustworthy (the 2026-12-11
+/// +11.145 taught us why).
 #[test]
 #[ignore = "SIM HONESTY — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
 fn gate_random_signal_control() {
