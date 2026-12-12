@@ -123,6 +123,35 @@ impl PFillModel {
         Ok(PFillModel { model })
     }
 
+    /// Load a serialized P(Fill) model written by
+    /// [`RidgeModel::to_json`] (the production artifact path: the P6
+    /// gate harness persists the calibrated model; the engine/orchestrator
+    /// re-hydrates it here).
+    ///
+    /// The SAME kind check as [`PFillModel::from_model`] applies — the
+    /// parsed model must be [`ModelKind::Logistic`] (the raw JSON carries
+    /// the kind token, and [`RidgeModel::from_json`] already validates the
+    /// token and the shape; a non-logistic payload is refused here a
+    /// second time so the log-odds interpretation stays total at this
+    /// boundary too).
+    ///
+    /// **Intercept convention (artifact contract):** the serialized
+    /// `intercept` ALREADY includes the Platt recalibration correction —
+    /// the P6 calibration folds Δc into the intercept *before* `to_json`
+    /// (see the type-level doc). A loaded model therefore predicts
+    /// calibrated probabilities directly via
+    /// [`predict_proba`](PFillModel::predict_proba); consumers must NOT
+    /// add Δc again.
+    pub fn from_json(s: &str) -> Result<PFillModel, ModelError> {
+        let model = RidgeModel::from_json(s)?;
+        if model.kind != ModelKind::Logistic {
+            return Err(ModelError::BadFormat(
+                "PFillModel requires kind=logistic (predict is a log-odds score)",
+            ));
+        }
+        Ok(PFillModel { model })
+    }
+
     /// The wrapped model (kind, weights, folded intercept) — read access
     /// for orchestration/telemetry.
     #[must_use]
@@ -171,5 +200,63 @@ mod tests {
         assert_eq!(p_fill(f64::NAN, 0.5), 0.0);
         assert_eq!(p_fill(1.0, f64::INFINITY), 0.0);
         assert!(p_fill(1e308, 1.0) == 0.0);
+    }
+
+    /// A synthetic logistic P(Fill) model (identity standardization,
+    /// "Platt-folded" negative intercept) over the pinned 6-feature row.
+    fn synthetic_logistic() -> RidgeModel {
+        RidgeModel {
+            weights: vec![0.4, -0.1, 0.05, -0.2, 1.5, -0.75],
+            // Artifact convention: the intercept already carries the Platt
+            // correction (Δc folded in before to_json).
+            intercept: -2.3485,
+            col_mean: vec![0.0; 6],
+            col_std: vec![1.0; 6],
+            kind: ModelKind::Logistic,
+        }
+    }
+
+    #[test]
+    fn from_json_round_trips_predictions_bit_identically() {
+        let model = PFillModel::from_model(synthetic_logistic()).expect("logistic kind");
+        let json = model.model().to_json().expect("finite coefficients");
+        let loaded = PFillModel::from_json(&json).expect("round trip");
+        // Gate-harness feature rows spanning the realistic range.
+        let rows: Vec<[f64; 6]> = vec![
+            [0.0, 5.0, 5.0, 1.0, 0.0, 0.0],
+            [2.5, 1000.0, 5.0, 2.0, 7.0, 0.02],
+            [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            [10.0, 1.0e3, 1.0e3, 5.5, 25.0, -0.5],
+        ];
+        for row in &rows {
+            let before = model.predict_proba(row);
+            let after = loaded.predict_proba(row);
+            assert_eq!(
+                before, after,
+                "round-tripped model must predict identical probabilities"
+            );
+        }
+        // And the loaded wrapper still refuses a re-wrapped kind drift.
+        assert_eq!(loaded, PFillModel::from_json(&json).expect("idempotent"));
+    }
+
+    #[test]
+    fn from_json_refuses_non_logistic_kinds() {
+        let mut ridge = synthetic_logistic();
+        ridge.kind = ModelKind::Ridge;
+        let json = ridge.to_json().expect("finite coefficients");
+        let err = PFillModel::from_json(&json).expect_err("ridge kind must be refused");
+        assert!(
+            matches!(err, ModelError::BadFormat(msg) if msg.contains("kind=logistic")),
+            "wrong error for non-logistic payload: {err:?}"
+        );
+        // A huber payload (with its kind-specific "delta" key) is likewise
+        // refused before it could ever be read as a log-odds.
+        let mut huber = synthetic_logistic();
+        huber.kind = ModelKind::Huber { delta: 1.0 };
+        let json = huber.to_json().expect("finite coefficients");
+        assert!(PFillModel::from_json(&json).is_err());
+        // Garbage that RidgeModel::from_json rejects propagates as-is.
+        assert!(PFillModel::from_json("not json at all").is_err());
     }
 }

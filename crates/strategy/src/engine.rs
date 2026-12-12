@@ -37,6 +37,55 @@
 //! **bit-identical** to the legacy sizing: all P(Fill) tracking
 //! (touch-level history, prediction window) is guarded behind the active
 //! flag and costs one branch per book event.
+//!
+//! **Stage II — the TFA engine rule (toxic flow avoidance):** when
+//! [`StrategyConfig::pfill_sizing`] `pfill_tfa_enabled` is set **and** the
+//! model is attached, every book event additionally applies the reviewer's
+//! rule «P(Fill) > 0.8 но mark_out < 0 → отменить до филла»:
+//!
+//! 1. **Trigger** — the adverse-correction state is toxic
+//!    ([`SignalStrategy::is_adverse`]: the REUSED P5 `AdverseState`, mean
+//!    mark-out < 0 — the same state that drives [`Regime::Shield`]) **and**
+//!    a RESTING order on the side predicts a fill probability above
+//!    [`PFILL_TFA_P_THRESHOLD`] at its own price (the SAME 6-feature
+//!    semantics as the sizing path, [`SignalStrategy::pfill_features_at`]).
+//!    No resting order on a side → nothing to do for that side.
+//! 2. **Cancel before fill** — the triggered side's wanted-quote slot is
+//!    dropped, so `manage_orders` cancels every resting order on that side
+//!    through the normal cadence and places nothing.
+//! 3. **Skip re-placing until the adverse state clears** — the side stays
+//!    latched dark (a per-side flag) for as long as the adverse state is
+//!    toxic, whether or not anything rests; the moment the P5 mean crosses
+//!    back (the Shield lift rule) every latch resets and the side quotes
+//!    again through the normal regime path.
+//!
+//! No new state machine: the toxic test and its release ARE the existing
+//! Shield state (the rolling P5 window is the hysteresis), and the regime
+//! transitions into/out of Shield stay with the `min_requote_events`
+//! machinery — the overlay only masks wanted-quote slots, it never forces
+//! a regime switch. The [`Regime::Flatten`] reduce-only side is exempt on
+//! both ends (never evaluated, never suppressed): risk reduction is not
+//! throttled by fill probability — the same principle as the sizing path.
+//!
+//! **Known consequence (MEASURED — see `tests/dd_measurement.rs` for the
+//! full A/B readout):** the P5 window is fill-driven with no time decay,
+//! so once BOTH sides are latched no fill can refresh the mean — a toxic
+//! mean then stays toxic and the engine stays dark for the rest of the
+//! run (the sim-quoter variant documents the same property). Worse, the
+//! latch freezes the engine WITH whatever inventory it holds: on the 6 h
+//! sym1 window the ON run cut toxic fills (2 vs 4, fees halved) yet its
+//! MaxDD DOUBLED (16.94 vs 8.10 USDT) — the open 0.005 BTC long kept
+//! losing mark-to-market while the OFF run kept trading and ended flat.
+//! The latch converts fill risk into inventory risk; on the measured
+//! window inventory risk dominated. Candidate owner follow-ups (design
+//! changes outside this workstream): flatten-on-latch, a time-decayed
+//! toxicity window, or per-side inventory-aware release.
+//! [`SignalStrategy::tfa_triggers`] and [`SignalStrategy::tfa_suppressed`]
+//! expose the latch for A/B readouts. This is the production-strategy
+//! variant of the rule (WS2 implements the sim-quoter variant, which is
+//! mark-out-triggered with a time-boxed cooldown and does NOT use the
+//! P(Fill) conjunct). With the flag off the overlay costs one branch per
+//! book event and nothing else.
 
 use std::collections::VecDeque;
 
@@ -94,6 +143,14 @@ const PFILL_LEVEL_HIST_CAP: usize = 1 << 16;
 /// size — both enter the feature vector as **raw/1000** (a 0.005-coin
 /// quote → 5.0, a 1M-raw level → 1000.0).
 const PFILL_QTY_SCALE: f64 = 1000.0;
+/// TFA rule fill-probability threshold (Stage II, plan-pinned): the
+/// reviewer's rule «P(Fill) > 0.8 но mark_out < 0 → отменить до филла» —
+/// a resting side whose predicted fill probability exceeds this while the
+/// adverse state is toxic is pulled before it can fill. A pinned engine
+/// constant (like [`MARKOUT_HORIZON_NS`]), not a config knob: the rule's
+/// only operator surface is its on/off flag
+/// (`PfillSizingConfig::pfill_tfa_enabled`).
+const PFILL_TFA_P_THRESHOLD: f64 = 0.8;
 
 /// One book-event snapshot of the two touch levels for the
 /// queue-depletion-rate feature (P6 gate-harness semantics: ONE entry per
@@ -186,15 +243,42 @@ pub struct SignalStrategy {
     /// Reused extractor output buffer (one row per book event at most).
     rows: Vec<FeatureRow>,
     /// Calibrated P(Fill) model — attached via the [`with_pfill_model`]
-    /// builder (default `None`); only consulted when the config flag
-    /// `pfill_sizing.enabled` is also set.
+    /// builder (default `None`); only consulted when a config flag asks
+    /// for it (`pfill_sizing.enabled` for sizing, `pfill_tfa_enabled`
+    /// for the Stage II rule).
     pfill_model: Option<PFillModel>,
     /// Touch-level history for the depletion-rate feature (one sample per
-    /// book event). Maintained ONLY while P(Fill) sizing is active.
+    /// book event). Maintained ONLY while a P(Fill) consumer (sizing or
+    /// the TFA rule) is active.
     pfill_level_hist: VecDeque<TouchSample>,
     /// Rolling `(ts_ms, p)` window of placement predictions for the
     /// `p_ref` median. Maintained ONLY while P(Fill) sizing is active.
     pfill_p_window: VecDeque<(i64, f64)>,
+    /// [`Self::pfill_p_window`]'s values as a sorted-by-`(p, id)` mirror —
+    /// the median read is O(1) order-statistic indexing, push/evict are
+    /// O(log n) search + O(n) shift (memmove-speed, no comparisons). The
+    /// naive alternative — `sort_by(total_cmp)` over the whole window per
+    /// placement — is O(n log n) ON EVERY BOOK EVENT once the strategy
+    /// requotes per event (the archive profile), i.e. minutes per replay
+    /// hour; the mirror keeps the values EXACTLY the order statistics of
+    /// the same multiset (ties broken by the unique id — the k-th
+    /// smallest VALUE is tie-permutation invariant), so every median is
+    /// bit-identical to the sort-based computation.
+    pfill_p_sorted: Vec<(u64, f64)>,
+    /// Id of the OLDEST entry in [`Self::pfill_p_window`] (ids assigned in
+    /// push order; the deque is FIFO, so the front's id is always this).
+    pfill_p_front_id: u64,
+    /// Id of the NEXT window entry (monotone — never reused).
+    pfill_p_next_id: u64,
+    /// Stage II TFA per-side latch: `[bid, ask]`, `true` = the side was
+    /// pulled by the rule and must not be re-placed while the adverse
+    /// state stays toxic (see the module doc). Stays `[false; 2]` unless
+    /// the TFA flag is set AND a model is attached.
+    tfa_suppressed: [bool; 2],
+    /// Stage II TFA: number of times the rule pulled a side (one per
+    /// trigger — a side latches once per toxic episode). Observability
+    /// only; never read by the decision path.
+    tfa_triggers: u64,
 }
 
 impl core::fmt::Debug for SignalStrategy {
@@ -262,12 +346,18 @@ impl SignalStrategy {
             pfill_model: None,
             pfill_level_hist: VecDeque::new(),
             pfill_p_window: VecDeque::new(),
+            pfill_p_sorted: Vec::new(),
+            pfill_p_front_id: 0,
+            pfill_p_next_id: 0,
+            tfa_suppressed: [false; 2],
+            tfa_triggers: 0,
         }
     }
 
-    /// Attach the calibrated P(Fill) model (Stage I). `None` (the default)
-    /// or the `pfill_sizing.enabled = false` config flag both leave the
-    /// engine bit-identical to the legacy sizing. Chain after [`new`]:
+    /// Attach the calibrated P(Fill) model (Stage I / Stage II). `None`
+    /// (the default) or both config flags (`pfill_sizing.enabled`,
+    /// `pfill_sizing.pfill_tfa_enabled`) at `false` leave the engine
+    /// bit-identical to the legacy sizing. Chain after [`new`]:
     /// `SignalStrategy::new(cfg, model, feature_cfg).with_pfill_model(Some(pfill))`.
     #[must_use]
     pub fn with_pfill_model(mut self, model: Option<PFillModel>) -> SignalStrategy {
@@ -314,6 +404,23 @@ impl SignalStrategy {
     #[must_use]
     pub fn is_adverse(&self) -> bool {
         self.adverse.multiplier() > 1.0
+    }
+
+    /// Stage II TFA per-side latch state `[bid, ask]` — `true` = the side
+    /// was pulled by the toxic-flow rule and is not re-placed while the
+    /// adverse state stays toxic (observability seam for A/B readouts;
+    /// `[false; 2]` whenever the rule is inactive).
+    #[must_use]
+    pub const fn tfa_suppressed(&self) -> [bool; 2] {
+        self.tfa_suppressed
+    }
+
+    /// Stage II TFA: how many times the rule pulled a side (one per
+    /// trigger; a side latches once per toxic episode). Observability
+    /// only — never read by the decision path.
+    #[must_use]
+    pub const fn tfa_triggers(&self) -> u64 {
+        self.tfa_triggers
     }
 
     /// Configuration this strategy runs under.
@@ -532,6 +639,22 @@ impl SignalStrategy {
         self.cfg.pfill_sizing.enabled && self.pfill_model.is_some()
     }
 
+    /// TFA engine rule (Stage II) is live when ITS flag is set and a
+    /// validated model is attached — deliberately independent of the
+    /// sizing master switch (`enabled`): the cancel-before-fill rule does
+    /// not need the size scaling to be active, and vice versa. Both flags
+    /// off (or no model) → the engine is bit-identical to the legacy one.
+    fn tfa_active(&self) -> bool {
+        self.cfg.pfill_sizing.pfill_tfa_enabled && self.pfill_model.is_some()
+    }
+
+    /// Any P(Fill) tracking (touch-level history for the depletion-rate
+    /// feature) is maintained while EITHER feature is live — both consume
+    /// the same 6-feature semantics, so both need the same history.
+    fn pfill_tracked(&self) -> bool {
+        self.pfill_active() || self.tfa_active()
+    }
+
     /// Push one touch-level sample and prune the trailing
     /// [`PFILL_DEPLETION_WINDOW_MS`] window (one entry per book event; the
     /// deque stays window-sized because every book event prunes — a future
@@ -601,17 +724,27 @@ impl SignalStrategy {
         (q_now - q_then) as f64 / elapsed_ms as f64
     }
 
-    /// Predict P(fill) for one placement (gate-harness 6-feature row —
-    /// feature semantics documented on [`dte_pricing::PFillModel`]) and
-    /// record it into the rolling `p_ref` window (evicting entries older
-    /// than `p_ref_window_ms`). Caller must ensure [`pfill_active`].
-    fn pfill_predict_at(
-        &mut self,
+    /// The 6 gate-harness features at `(side, price_raw)` for an order of
+    /// `size_raw` — the ONE feature-semantics definition shared by both
+    /// P(Fill) consumers: the placement-time sizing path and the Stage II
+    /// TFA resting-side check (feature order documented on
+    /// [`dte_pricing::PFillModel`]). `exclude_order_id` — a resting order
+    /// whose remaining qty must NOT count into the q_ahead proxy: the
+    /// sizing path passes `None` (the candidate order is not resting yet,
+    /// so every resting same-price order is ahead of it — the legacy
+    /// expression, unchanged), the TFA check passes the evaluated order's
+    /// own id (its remaining qty is not queue ahead of it). At most one
+    /// order per side rests in practice — [`manage_orders`] keeps a single
+    /// exact match per side — so excluding the evaluated order leaves
+    /// exactly the queue ahead of it.
+    fn pfill_features_at(
+        &self,
         ctx: &EventCtx<'_>,
         side: Side,
         price_raw: i64,
         size_raw: i64,
-    ) -> f64 {
+        exclude_order_id: Option<u64>,
+    ) -> [f64; 6] {
         let now_ms = ctx.sim_time_ns.div_euclid(1_000_000);
         let tick_raw = self.feat_cfg.tick.raw() as f64;
         let touch_raw = match side {
@@ -624,15 +757,13 @@ impl SignalStrategy {
         };
         // q_ahead proxy — the simulator's `materialize_place` rule
         // evaluated at decision time: venue qty at our level + our own
-        // earlier resting orders at the same price (this order is not
-        // resting yet, so it correctly excludes itself).
+        // earlier resting orders at the same price (minus any excluded
+        // order — see the parameter doc).
         let venue_qty = book_level_qty(ctx.book, side, price_raw);
         let mut q_ahead = venue_qty;
-        for o in ctx
-            .open_orders
-            .iter()
-            .filter(|o| o.side == side && o.price_raw == price_raw)
-        {
+        for o in ctx.open_orders.iter().filter(|o| {
+            o.side == side && o.price_raw == price_raw && Some(o.order_id) != exclude_order_id
+        }) {
             q_ahead = q_ahead.saturating_add(o.remaining_qty_raw);
         }
         // Depletion tracks the VENUE level (our own orders are not part of
@@ -643,39 +774,78 @@ impl SignalStrategy {
             Some(r) => (r.spread_ticks, r.trade_rate),
             None => (0.0, 0.0), // defensive default (no emitted row yet)
         };
-        let features = [
+        [
             distance_ticks,
             q_ahead as f64 / PFILL_QTY_SCALE,
             size_raw as f64 / PFILL_QTY_SCALE,
             spread_ticks,
             trade_rate,
             depletion_rate,
-        ];
+        ]
+    }
+
+    /// Predict P(fill) for one placement (gate-harness 6-feature row —
+    /// feature semantics documented on [`dte_pricing::PFillModel`]) and
+    /// record it into the rolling `p_ref` window (evicting entries older
+    /// than `p_ref_window_ms`). Caller must ensure [`pfill_active`].
+    fn pfill_predict_at(
+        &mut self,
+        ctx: &EventCtx<'_>,
+        side: Side,
+        price_raw: i64,
+        size_raw: i64,
+    ) -> f64 {
+        let features = self.pfill_features_at(ctx, side, price_raw, size_raw, None);
         let p = self
             .pfill_model
             .as_ref()
             .expect("pfill_active implies a model")
             .predict_proba(&features);
         // Rolling p_ref window: record, then evict older than the window.
+        let now_ms = ctx.sim_time_ns.div_euclid(1_000_000);
+        let id = self.pfill_p_next_id;
+        self.pfill_p_next_id += 1;
         self.pfill_p_window.push_back((now_ms, p));
+        // Sorted-mirror insert: key `(p, id)` is unique (ids never reused)
+        // and orders exactly like `sort_by(total_cmp)` up to tie order —
+        // order statistics are tie-permutation invariant, so the median
+        // below is bit-identical to the sort-based one.
+        let pos = self
+            .pfill_p_sorted
+            .partition_point(|&(sid, sp)| (sp, sid) < (p, id));
+        self.pfill_p_sorted.insert(pos, (id, p));
         let horizon = now_ms.saturating_sub(self.cfg.pfill_sizing.p_ref_window_ms.max(1));
         while self
             .pfill_p_window
             .front()
             .is_some_and(|&(ts, _)| ts < horizon)
         {
-            self.pfill_p_window.pop_front();
+            let (_, front_p) = self.pfill_p_window.pop_front().expect("front checked");
+            let front_id = self.pfill_p_front_id;
+            self.pfill_p_front_id += 1;
+            let pos = self
+                .pfill_p_sorted
+                .partition_point(|&(sid, sp)| (sp, sid) < (front_p, front_id));
+            debug_assert_eq!(
+                self.pfill_p_sorted.get(pos),
+                Some(&(front_id, front_p)),
+                "sorted mirror and window must stay in 1:1 correspondence"
+            );
+            self.pfill_p_sorted.remove(pos);
         }
         p
     }
 
     /// Scale factor for one placement: `clamp(p / p_ref, size_floor, 1.0)`
-    /// where `p_ref` is the median of the rolling prediction window (the
-    /// neutral warmup value until [`PFILL_WARMUP_SAMPLES`] samples are in).
-    /// Config fields are defensively sanitized (NaN/±inf `size_floor`
-    /// degrades to the 0.2 default, out-of-range values clamp into
-    /// `[0, 1]`; same for the warmup). A degenerate reference (`p_ref ≤ 0`
-    /// — every recent prediction was exactly 0) carries no relative
+    /// where `p_ref` is the median of the rolling prediction window — read
+    /// as order statistics off the sorted mirror
+    /// ([`Self::pfill_p_sorted`], O(1); see the field doc for why the
+    /// mirror, and why the values are bit-identical to a per-call sort) —
+    /// with the neutral warmup value until [`PFILL_WARMUP_SAMPLES`]
+    /// samples are in. Config fields are defensively sanitized (NaN/±inf
+    /// `size_floor` degrades to the 0.2 default, out-of-range values clamp
+    /// into `[0, 1]`; same for the warmup). A degenerate reference (`p_ref
+    /// ≤ 0` — every recent prediction was exactly 0) carries no relative
     /// signal → unscaled (factor 1.0).
     fn pfill_scale(&self, p: f64) -> f64 {
         let pc = &self.cfg.pfill_sizing;
@@ -691,16 +861,17 @@ impl SignalStrategy {
             0.5
         };
         let warmup = warmup.clamp(0.0, 1.0);
-        let p_ref = if self.pfill_p_window.len() >= PFILL_WARMUP_SAMPLES {
-            // Rolling median, `total_cmp` sort (determinism contract; the
-            // even case averages the two central order statistics).
-            let mut v: Vec<f64> = self.pfill_p_window.iter().map(|&(_, p)| p).collect();
-            v.sort_by(f64::total_cmp);
-            let mid = v.len() / 2;
-            if v.len() % 2 == 1 {
-                v[mid]
+        let p_ref = if self.pfill_p_sorted.len() >= PFILL_WARMUP_SAMPLES {
+            // Rolling median over the SAME multiset a `sort_by(total_cmp)`
+            // would produce (the mirror is sorted by `(p, id)`; the k-th
+            // smallest VALUE does not depend on tie order). The even case
+            // averages the two central order statistics.
+            let n = self.pfill_p_sorted.len();
+            let mid = n / 2;
+            if n % 2 == 1 {
+                self.pfill_p_sorted[mid].1
             } else {
-                (v[mid - 1] + v[mid]) / 2.0
+                (self.pfill_p_sorted[mid - 1].1 + self.pfill_p_sorted[mid].1) / 2.0
             }
         } else {
             warmup
@@ -729,6 +900,69 @@ impl SignalStrategy {
         let p = self.pfill_predict_at(ctx, side, price_raw, base_qty);
         let scale = self.pfill_scale(p);
         scaled_quote_qty(base_qty, scale, self.cfg.lot_floor_raw())
+    }
+
+    // --- Stage II: TFA engine rule (toxic flow avoidance) — the
+    // reviewer's «P(Fill) > 0.8 но mark_out < 0 → отменить до филла» at
+    // the production-strategy level (WS2 implements the sim-quoter
+    // variant). Active only when the TFA flag is set AND a model is
+    // attached ([`tfa_active`]). The toxic gate REUSES the P5
+    // [`AdverseState`] (`is_adverse` ⇔ mean mark-out < 0 — the state that
+    // drives Shield; its rolling window IS the documented hysteresis), so
+    // there is no second toxicity detector and no bypass of the Shield
+    // machinery: the rule only latches wanted-quote slots off. ----------
+
+    /// Stage II TFA state update — once per book event, before the quote
+    /// decision (the requote cadence regime transitions are evaluated on).
+    /// Caller must ensure [`tfa_active`].
+    ///
+    /// * **Adverse state cleared** (the P5 lift rule) → every latch
+    ///   resets; re-placement resumes through the normal regime path.
+    /// * **Adverse state toxic** → each not-yet-latched side on which a
+    ///   RESTING order's predicted fill probability exceeds
+    ///   [`PFILL_TFA_P_THRESHOLD`] latches ([`tfa_side_high_p`]; one
+    ///   counted trigger per side per toxic episode). A side with nothing
+    ///   resting is left alone: there is nothing to pull.
+    /// * [`Regime::Flatten`] never latches a side — its reduce-only order
+    ///   is risk reduction (it does still honor a latch set earlier).
+    fn tfa_update(&mut self, ctx: &EventCtx<'_>) {
+        if !self.is_adverse() {
+            self.tfa_suppressed = [false; 2];
+            return;
+        }
+        if self.regime == Regime::Flatten {
+            return;
+        }
+        for (side, idx) in [(Side::Bid, BID), (Side::Ask, ASK)] {
+            if self.tfa_suppressed[idx] || !self.tfa_side_high_p(ctx, side) {
+                continue;
+            }
+            self.tfa_suppressed[idx] = true;
+            self.tfa_triggers += 1;
+        }
+    }
+
+    /// Whether some RESTING order on `side` predicts a fill probability
+    /// above [`PFILL_TFA_P_THRESHOLD`] at its own price — the P(Fill) half
+    /// of the reviewer's rule, on the SAME 6-feature semantics as the
+    /// sizing path ([`pfill_features_at`]; the order is excluded from its
+    /// own q_ahead, and its remaining qty is the size feature). `false`
+    /// when nothing rests on the side. Caller must ensure [`tfa_active`].
+    fn tfa_side_high_p(&self, ctx: &EventCtx<'_>, side: Side) -> bool {
+        let model = self
+            .pfill_model
+            .as_ref()
+            .expect("tfa_active implies a model");
+        ctx.open_orders.iter().filter(|o| o.side == side).any(|o| {
+            let features = self.pfill_features_at(
+                ctx,
+                side,
+                o.price_raw,
+                o.remaining_qty_raw,
+                Some(o.order_id),
+            );
+            model.predict_proba(&features) > PFILL_TFA_P_THRESHOLD
+        })
     }
 
     /// Quote requests for the current regime, or `None` when the book has
@@ -837,6 +1071,23 @@ impl SignalStrategy {
                             qty_raw: reduce,
                         });
                     }
+                }
+            }
+        }
+        // Stage II TFA overlay: a latched side quotes nothing —
+        // wanted[idx] = None makes `manage_orders` cancel every resting
+        // order on the side (the "cancel before fill" half) and place
+        // nothing (the "skip re-placing" half) through the normal cadence.
+        // The latch itself is owned by [`tfa_update`]: it sets while the
+        // adverse state is toxic and resets when that state clears (the P5
+        // lift rule) — the regime switch into/out of Shield stays with the
+        // existing min_requote_events hysteresis, nothing is forced.
+        // Flatten is exempt: the reduce-only exit is risk reduction,
+        // never throttled by fill probability (the sizing-path principle).
+        if self.tfa_active() && self.regime != Regime::Flatten {
+            for idx in [BID, ASK] {
+                if self.tfa_suppressed[idx] {
+                    wanted[idx] = None;
                 }
             }
         }
@@ -1080,10 +1331,17 @@ impl Strategy for SignalStrategy {
         // stale views and the price-mismatch path below cancels/replaces
         // them through the normal cadence.
         // P(Fill) tracking (depletion-rate history): one touch snapshot
-        // per book event, ONLY while sizing is active (one branch of cost
-        // otherwise — the bit-identical control guarantee).
-        if self.pfill_active() {
+        // per book event, ONLY while a P(Fill) consumer is active (sizing
+        // or the Stage II TFA rule — both share the feature semantics; one
+        // branch of cost otherwise — the bit-identical control guarantee).
+        if self.pfill_tracked() {
             self.record_touch_snapshot(ctx);
+        }
+        // Stage II TFA latch update — after the touch snapshot (the
+        // resting-order features read it) and before the quote decision
+        // that honors the latches. One branch when the rule is off.
+        if self.tfa_active() {
+            self.tfa_update(ctx);
         }
         match self.wanted_quotes(ctx) {
             Some(wanted) => manage_orders(ctx.open_orders, &wanted),

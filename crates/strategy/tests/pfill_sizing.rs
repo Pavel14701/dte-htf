@@ -16,6 +16,13 @@
 //! | `rolling_median_follows_high_then_low` | p high → qty = base; p drops → scaled qty decreases and **stabilizes at the floor** (median p_ref stays high; 15-min window never evicts in-run) |
 //! | `rolling_median_recovers_after_valley` | p recovers high after the low valley → scale unclamps → qty returns to base (adaptation both directions) |
 //! | `enabled_run_is_deterministic` | same inputs → identical fills digest + equity curve across replays |
+//! | `tfa_pulls_toxic_high_p_side_then_resumes` | Stage II engine rule («P(Fill) > 0.8 но mark_out < 0 → отменить до филла»): adverse toxic + a RESTING order with p = 1.0 → that side is cancelled and latched dark (no re-placement) while the adverse state stays toxic; the side with nothing resting is never touched; the latch resets and the side re-places when the adverse mean clears (P5 lift rule) |
+//! | `tfa_latched_side_stays_dark_through_shield_other_side_quotes` | the latch rides the EXISTING machinery: the regime still switches to Shield on its own `min_requote_events` hysteresis, the non-triggered side quotes through the legacy Shield path, the latched side is never re-placed |
+//! | `tfa_both_sides_latched_stays_dark_until_adverse_clears` | characterization of the known consequence: nothing resting → nothing to do (a fresh side IS placed, then pulled once it rests); with both sides latched the engine is fully dark and — the P5 window being fill-driven — only an outside improvement of the mean can release it |
+//! | `tfa_flatten_reduce_only_side_is_exempt` | Flatten never latches: the reduce-only order keeps resting through a toxic, high-p phase |
+//! | `tfa_flatten_still_quotes_a_latched_side` | Flatten still places its reduce-only order on a side that is latched (risk reduction is not throttled); the latches are honored-exempt, not cleared |
+//! | `tfa_flag_off_keeps_legacy_behavior` | TFA flag OFF (default) → the resting side survives the same toxic phase untouched (bit-identical control) |
+//! | `tfa_respects_the_p_threshold` | adverse toxic but predicted p ≈ 0.0067 < 0.8 → the rule never latches (the P(Fill) half is load-bearing) |
 
 use dte_alpha::features::FeatureConfig;
 use dte_alpha::lin::{ModelKind, RidgeModel};
@@ -97,10 +104,42 @@ fn trade_rate_model() -> PFillModel {
     .expect("logistic kind")
 }
 
+/// Distance-decreasing logistic P(Fill): `score = 8.4 − distance_ticks`
+/// — the natural shape (fill probability decays with the quote's distance
+/// from the touch, like the exp-decay fallback). On the driver's book:
+/// `p ≈ 1.0` at the touch (distance 0, the QuoteBid placement), `0.95` at
+/// the Shield bid (5.5 ticks back), `0.71` at the Shield ask (7.5 ticks
+/// back — BELOW the 0.8 trigger). One fixed model therefore separates
+/// the two sides of a Shield pair.
+fn distance_model() -> PFillModel {
+    PFillModel::from_model(RidgeModel {
+        weights: vec![-1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        intercept: 8.4,
+        col_mean: vec![0.0; 6],
+        col_std: vec![1.0; 6],
+        kind: ModelKind::Logistic,
+    })
+    .expect("logistic kind")
+}
+
 fn pfill_enabled() -> StrategyConfig {
     StrategyConfig {
         pfill_sizing: PfillSizingConfig {
             enabled: true,
+            ..PfillSizingConfig::default()
+        },
+        ..StrategyConfig::default()
+    }
+}
+
+/// TFA-only config (Stage II engine rule): the toxic-flow avoidance flag
+/// is INDEPENDENT of the sizing master switch — this proves the rule
+/// works with `enabled = false` (and that its flag alone changes nothing
+/// when the adverse state is neutral).
+fn tfa_enabled() -> StrategyConfig {
+    StrategyConfig {
+        pfill_sizing: PfillSizingConfig {
+            pfill_tfa_enabled: true,
             ..PfillSizingConfig::default()
         },
         ..StrategyConfig::default()
@@ -619,4 +658,437 @@ fn enabled_run_is_deterministic() {
     assert_eq!(a.fills_digest(), b.fills_digest(), "identical fills digest");
     assert_eq!(a.equity_curve, b.equity_curve, "identical equity curve");
     assert_eq!(a.final_position_raw, b.final_position_raw);
+}
+
+// ---------------------------------------------------------------------------
+// Stage II — TFA engine rule gates (the engine-level «P(Fill) > 0.8 но
+// mark_out < 0 → отменить до филла»; WS2 owns the sim-quoter variant).
+// The adverse state is driven through the documented test seam
+// (`record_fill_markout`) — the same rolling `AdverseState` the engine
+// records real fill mark-outs into.
+// ---------------------------------------------------------------------------
+
+/// (order_id) of every cancel in the action batch.
+fn cancels(actions: &[Action]) -> Vec<u64> {
+    actions
+        .iter()
+        .filter_map(|a| match *a {
+            Action::Cancel { order_id } => Some(order_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn tfa_pulls_toxic_high_p_side_then_resumes() {
+    let step = 50 * MS;
+    // Sizing DISABLED + TFA enabled: proves the rule's independence from
+    // the sizing master switch.
+    let mut d = Driver::new(
+        tfa_enabled(),
+        imb_model(2e-4),
+        Some(const_p_model(10.0)), // p = 1.0 > 0.8 at every price
+        step,
+    );
+    // Event 1 (adverse state neutral): QuoteBid places the base-size bid
+    // at the touch; a high p alone never latches anything.
+    let a = quiet_book(&mut d);
+    assert_eq!(places(&a), vec![(Side::Bid, MID - TICK, 5_000)]);
+    assert_eq!(d.resting_bid_qty(), 5_000);
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2]);
+    assert_eq!(d.strat.tfa_triggers(), 0);
+
+    // Make the adverse-correction state toxic (mean mark-out < 0 — the
+    // reused P5 state; its rolling window IS the hysteresis).
+    d.strat.record_fill_markout(-1.0);
+    assert!(d.strat.is_adverse());
+
+    // Event 2 — trigger + cancel: the RESTING bid predicts p = 1.0 > 0.8
+    // while toxic → the side latches and its wanted slot is dropped, so
+    // `manage_orders` pulls exactly the resting bid and places nothing.
+    let a = quiet_book(&mut d);
+    assert_eq!(cancels(&a).len(), 1, "exactly the resting bid is pulled");
+    assert!(
+        places(&a).is_empty(),
+        "nothing re-placed on the pull cycle, got {a:?}"
+    );
+    assert!(
+        d.open.iter().all(|o| o.side != Side::Bid),
+        "the bid is gone before it can fill"
+    );
+    assert_eq!(
+        d.strat.tfa_suppressed(),
+        [true, false],
+        "bid latched; the ask side has nothing resting → nothing to do"
+    );
+    assert_eq!(d.strat.tfa_triggers(), 1);
+    assert_eq!(
+        d.strat.regime(),
+        Regime::QuoteBid,
+        "the rule forced no regime switch (hysteresis owns those)"
+    );
+
+    // Events 3..6 — skip re-placing: QuoteBid still wants the bid every
+    // cycle, but the latch keeps the side dark: no re-place, no cancel
+    // churn.
+    for _ in 0..4 {
+        let a = quiet_book(&mut d);
+        assert!(a.is_empty(), "latched side must stay dark, got {a:?}");
+    }
+    assert_eq!(d.strat.regime(), Regime::QuoteBid);
+    assert_eq!(
+        d.strat.tfa_triggers(),
+        1,
+        "a side latches once per toxic episode"
+    );
+
+    // The adverse state clears (mean(−1, +2) > 0 — the P5 lift rule) →
+    // every latch resets and the side re-places through the normal path.
+    d.strat.record_fill_markout(2.0);
+    assert!(!d.strat.is_adverse());
+    let a = quiet_book(&mut d);
+    assert_eq!(
+        places(&a),
+        vec![(Side::Bid, MID - TICK, 5_000)],
+        "adverse cleared → the bid re-places at the base size"
+    );
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2]);
+}
+
+#[test]
+fn tfa_flag_off_keeps_legacy_behavior() {
+    let step = 50 * MS;
+    // Same scenario, TFA OFF (the plan-pinned default): within the
+    // pre-hysteresis window (no regime switch yet — elapsed < 5), the
+    // resting bid survives the identical toxic phase untouched, while the
+    // TFA-ON run pulled it at the very first toxic event.
+    let mut d = Driver::new(
+        StrategyConfig::default(),
+        imb_model(2e-4),
+        Some(const_p_model(10.0)),
+        step,
+    );
+    let a = quiet_book(&mut d);
+    assert_eq!(places(&a), vec![(Side::Bid, MID - TICK, 5_000)]);
+    d.strat.record_fill_markout(-1.0);
+    for _ in 0..4 {
+        let a = quiet_book(&mut d);
+        assert!(
+            places(&a).is_empty() && cancels(&a).is_empty(),
+            "flag OFF: the stable intent is kept, no pulls"
+        );
+        assert_eq!(d.resting_bid_qty(), 5_000, "legacy: the bid keeps resting");
+    }
+    // The latch state never even initializes: the rule is fully dark.
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2]);
+    assert_eq!(d.strat.tfa_triggers(), 0);
+}
+
+#[test]
+fn tfa_respects_the_p_threshold() {
+    let step = 50 * MS;
+    // TFA on, but the model predicts p = sigmoid(−5) ≈ 0.0067 < 0.8 at
+    // every price: the P(Fill) half is load-bearing — nothing latches
+    // while the adverse state is toxic; quoting continues (the
+    // pre-hysteresis window keeps the resting bid, the later Shield
+    // switch re-quotes through the LEGACY machinery).
+    let mut d = Driver::new(
+        tfa_enabled(),
+        imb_model(2e-4),
+        Some(const_p_model(-5.0)),
+        step,
+    );
+    let a = quiet_book(&mut d);
+    assert_eq!(places(&a), vec![(Side::Bid, MID - TICK, 5_000)]);
+    d.strat.record_fill_markout(-1.0);
+    assert!(d.strat.is_adverse());
+    for _ in 0..4 {
+        let a = quiet_book(&mut d);
+        assert!(
+            cancels(&a).is_empty(),
+            "p below the 0.8 threshold must never pull, got {a:?}"
+        );
+        assert_eq!(d.resting_bid_qty(), 5_000);
+    }
+    // Past the hysteresis the legacy Shield widening takes over and the
+    // strategy QUOTES AGAIN (widened pair) — TFA never keeps a side dark
+    // when the model does not predict fills.
+    let mut placed_any = false;
+    for _ in 0..6 {
+        placed_any |= !places(&quiet_book(&mut d)).is_empty();
+    }
+    assert!(placed_any, "low p → the rule never suppresses quoting");
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2], "never latched");
+    assert_eq!(d.strat.tfa_triggers(), 0, "never triggered");
+}
+
+/// Shield pair of the driver's book: fair = 50_000_100, widened half-
+/// spread δ × 1.5 = 750 → bid 5.5 ticks behind the touch, ask 7.5 ticks
+/// in front of it (the distance model's two sides).
+const SHIELD_BID: i64 = 49_999_350;
+const SHIELD_ASK: i64 = 50_000_850;
+/// The same pair once the adverse state has cleared (multiplier back to
+/// 1.0 → half-spread δ = 500): the regime label may still be Shield, the
+/// width is not.
+const NEUTRAL_BID: i64 = 49_999_600;
+const NEUTRAL_ASK: i64 = 50_000_600;
+
+/// Remaining qty of the resting ask (`None` when nothing rests there).
+fn resting_ask_qty(d: &Driver) -> Option<i64> {
+    d.open
+        .iter()
+        .find(|o| o.side == Side::Ask)
+        .map(|o| o.remaining_qty_raw)
+}
+
+#[test]
+fn tfa_latched_side_stays_dark_through_shield_other_side_quotes() {
+    let step = 50 * MS;
+    let mut d = Driver::new(tfa_enabled(), imb_model(2e-4), Some(distance_model()), step);
+    let a = quiet_book(&mut d);
+    assert_eq!(places(&a), vec![(Side::Bid, MID - TICK, 5_000)]);
+    d.strat.record_fill_markout(-1.0);
+
+    // Trigger at the first toxic cycle (the touch bid is p ≈ 1.0).
+    let a = quiet_book(&mut d);
+    assert_eq!(cancels(&a).len(), 1);
+    assert_eq!(d.strat.tfa_suppressed(), [true, false]);
+    // The existing min_requote_events hysteresis still owns the switch:
+    // QuoteBid holds for 4 more events, then Shield enters ON ITS OWN
+    // (desired = Shield since the adverse state is toxic).
+    for _ in 0..4 {
+        assert!(quiet_book(&mut d).is_empty(), "latched bid stays dark");
+    }
+    assert_eq!(
+        d.strat.regime(),
+        Regime::QuoteBid,
+        "hysteresis not bypassed"
+    );
+    let a = quiet_book(&mut d);
+    assert_eq!(
+        d.strat.regime(),
+        Regime::Shield,
+        "the legacy switch into Shield"
+    );
+    // Shield quotes its widened pair through the legacy path: the ask
+    // (nothing resting on it → nothing to do) is placed; the latched bid
+    // slot is masked — no bid placement.
+    assert_eq!(
+        places(&a),
+        vec![(Side::Ask, SHIELD_ASK, 5_000)],
+        "Shield: the non-triggered side quotes, the latched side does not"
+    );
+    assert_eq!(d.strat.tfa_suppressed(), [true, false]);
+    assert_eq!(d.strat.tfa_triggers(), 1);
+
+    // The ask rests at 7.5 ticks (p = 0.71 < 0.8) → it never latches and
+    // keeps quoting; the bid is never re-placed while latched.
+    for _ in 0..2 {
+        let a = quiet_book(&mut d);
+        assert!(
+            places(&a).iter().all(|&(s, _, _)| s != Side::Bid),
+            "latched side must not be re-placed, got {a:?}"
+        );
+        assert!(cancels(&a).is_empty(), "the healthy ask is left resting");
+    }
+    assert_eq!(resting_ask_qty(&d), Some(5_000));
+    assert_eq!(d.strat.tfa_suppressed(), [true, false]);
+    assert_eq!(d.strat.tfa_triggers(), 1);
+
+    // Adverse clears INSIDE the regime's hysteresis window (3 events
+    // since the Shield entry < 5): the latch resets at once, and the
+    // regime — still labelled Shield — re-quotes BOTH sides through the
+    // normal path at the normal width (the widening tracks the adverse
+    // state every cycle; only the regime label waits for the hysteresis).
+    d.strat.record_fill_markout(2.0);
+    let a = quiet_book(&mut d);
+    assert_eq!(
+        d.strat.regime(),
+        Regime::Shield,
+        "the regime label is the hysteresis's to change"
+    );
+    assert_eq!(
+        places(&a),
+        vec![
+            (Side::Bid, NEUTRAL_BID, 5_000),
+            (Side::Ask, NEUTRAL_ASK, 5_000)
+        ],
+        "adverse cleared → both sides quote again (bid was latched)"
+    );
+    assert_eq!(
+        cancels(&a).len(),
+        1,
+        "the wide ask is replaced by the normal one"
+    );
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2]);
+    assert_eq!(resting_ask_qty(&d), Some(5_000));
+
+    // … and the regime itself leaves Shield only when its own
+    // min_requote_events hysteresis allows (legacy behavior, untouched):
+    // QuoteBid takes the touch bid and drops the ask.
+    let mut switched = false;
+    for _ in 0..6 {
+        let a = quiet_book(&mut d);
+        if d.strat.regime() == Regime::QuoteBid {
+            assert_eq!(places(&a), vec![(Side::Bid, MID - TICK, 5_000)]);
+            switched = true;
+            break;
+        }
+    }
+    assert!(
+        switched,
+        "the legacy hysteresis lets the regime leave Shield"
+    );
+}
+
+#[test]
+fn tfa_both_sides_latched_stays_dark_until_adverse_clears() {
+    // KNOWN CONSEQUENCE, characterized (see the engine module doc): the
+    // rule needs a RESTING order to trigger, and the P5 window that
+    // releases the latch is fill-driven with no time decay.
+    let step = 50 * MS;
+    let mut d = Driver::new(
+        tfa_enabled(),
+        imb_model(2e-4),
+        Some(const_p_model(10.0)), // p = 1.0 on both sides, always
+        step,
+    );
+    // Toxic BEFORE the first quote: nothing rests → nothing to do, so
+    // Shield's pair IS placed (one cycle of exposure by the rule's own
+    // definition: it cancels resting orders, it does not pre-screen).
+    d.strat.record_fill_markout(-1.0);
+    let a = quiet_book(&mut d);
+    assert_eq!(d.strat.regime(), Regime::Shield);
+    assert_eq!(
+        places(&a),
+        vec![
+            (Side::Bid, SHIELD_BID, 5_000),
+            (Side::Ask, SHIELD_ASK, 5_000)
+        ],
+        "no resting order → nothing to do: both sides placed"
+    );
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2]);
+
+    // Next cycle both rest with p = 1.0 → both latch, both pulled.
+    let a = quiet_book(&mut d);
+    assert_eq!(cancels(&a).len(), 2, "both resting orders pulled");
+    assert!(places(&a).is_empty());
+    assert!(d.open.is_empty(), "fully dark");
+    assert_eq!(d.strat.tfa_suppressed(), [true; 2]);
+    assert_eq!(d.strat.tfa_triggers(), 2);
+
+    // Fully dark ⇒ no fill ⇒ the P5 mean cannot move ⇒ the adverse state
+    // stays toxic ⇒ the latches hold. The engine stays dark for as long
+    // as nothing external refreshes the mean.
+    for _ in 0..20 {
+        assert!(
+            quiet_book(&mut d).is_empty(),
+            "dark while both latches hold"
+        );
+    }
+    assert_eq!(d.strat.adverse_mean_markout(), Some(-1.0));
+    assert!(d.strat.is_adverse());
+    assert_eq!(d.strat.tfa_suppressed(), [true; 2]);
+    assert_eq!(d.strat.tfa_triggers(), 2, "no re-trigger while latched");
+
+    // Release: the mean improves (here through the test seam; in a live
+    // run only a fill can do it) → both latches reset. ≥ 5 events have
+    // passed since the Shield entry, so the legacy hysteresis lets the
+    // regime go straight back to QuoteBid: the touch bid, no ask.
+    d.strat.record_fill_markout(2.0);
+    let a = quiet_book(&mut d);
+    assert_eq!(
+        places(&a),
+        vec![(Side::Bid, MID - TICK, 5_000)],
+        "adverse cleared → quoting resumes through the legacy regime path"
+    );
+    assert_eq!(d.strat.regime(), Regime::QuoteBid);
+    assert_eq!(d.strat.tfa_suppressed(), [false; 2]);
+}
+
+#[test]
+fn tfa_flatten_reduce_only_side_is_exempt() {
+    let step = 50 * MS;
+    // Position beyond the cap + toxic + p = 1.0 everywhere: the reduce-
+    // only order is never evaluated, never latched, never pulled.
+    let mut d = Driver::new(
+        tfa_enabled(),
+        imb_model(2e-4),
+        Some(const_p_model(10.0)),
+        step,
+    );
+    d.pos = 25_000; // > position_cap_raw = 20_000
+    d.strat.record_fill_markout(-1.0);
+    let a = quiet_book(&mut d);
+    assert_eq!(
+        places(&a),
+        vec![(Side::Ask, MID + TICK, 5_000)],
+        "Flatten places its reduce-only ask"
+    );
+    assert_eq!(d.strat.regime(), Regime::Flatten);
+    for _ in 0..8 {
+        let a = quiet_book(&mut d);
+        assert!(
+            places(&a).is_empty() && cancels(&a).is_empty(),
+            "the reduce-only order keeps resting, got {a:?}"
+        );
+    }
+    assert_eq!(resting_ask_qty(&d), Some(5_000));
+    assert_eq!(
+        d.strat.tfa_suppressed(),
+        [false; 2],
+        "Flatten never latches"
+    );
+    assert_eq!(d.strat.tfa_triggers(), 0);
+}
+
+#[test]
+fn tfa_flatten_still_quotes_a_latched_side() {
+    let step = 50 * MS;
+    // Both sides latched in Shield (the scenario of the characterization
+    // gate above) …
+    let mut d = Driver::new(
+        tfa_enabled(),
+        imb_model(2e-4),
+        Some(const_p_model(10.0)),
+        step,
+    );
+    d.strat.record_fill_markout(-1.0);
+    quiet_book(&mut d); // Shield pair placed
+    let a = quiet_book(&mut d);
+    assert_eq!(cancels(&a).len(), 2);
+    assert_eq!(d.strat.tfa_suppressed(), [true; 2]);
+
+    // … then the position breaches the cap: Flatten must still place its
+    // reduce-only order — on a LATCHED side — once its own hysteresis
+    // allows the switch (5 events after the Shield entry).
+    d.pos = 25_000;
+    let mut switched_at = None;
+    for k in 0..8 {
+        let a = quiet_book(&mut d);
+        assert!(cancels(&a).is_empty(), "nothing rests to cancel");
+        if d.strat.regime() == Regime::Flatten {
+            assert_eq!(
+                places(&a),
+                vec![(Side::Ask, MID + TICK, 5_000)],
+                "Flatten quotes the reduce-only side despite the latch"
+            );
+            switched_at = Some(k);
+            break;
+        }
+        assert!(
+            places(&a).is_empty(),
+            "pre-hysteresis: still Shield and dark, got {a:?}"
+        );
+    }
+    let k = switched_at.expect("Flatten reached");
+    assert_eq!(
+        k, 4,
+        "the switch waited for min_requote_events (5 book events)"
+    );
+    assert_eq!(resting_ask_qty(&d), Some(5_000));
+    // The latches themselves are untouched (the adverse state is still
+    // toxic): Flatten is exempt from HONORING them, it does not clear them.
+    assert_eq!(d.strat.tfa_suppressed(), [true; 2]);
+    assert_eq!(d.strat.tfa_triggers(), 2);
 }

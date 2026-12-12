@@ -73,10 +73,15 @@ pub fn prod_config() -> StrategyConfig {
 /// weights; the stress gates need a deterministic, sign-controlled,
 /// imbalance-sensitive signal — the same convention as
 /// `crates/strategy/tests/strategy_gates.rs`.
+///
+/// Slot note: the weight rides the **v2** `FEATURE_NAMES` contract (WS1
+/// rework — slot 4 = `imbalance_l1`; the v1 layout had it at slot 5,
+/// which is `cvd` now). Sign note: the v2 best-quote imbalance keeps the
+/// v1 formula `(b1 − a1)/(b1 + a1)`, unchanged.
 #[must_use]
 pub fn prod_like_model() -> RidgeModel {
     let mut w = vec![0.0; 8];
-    w[5] = 1e-5; // imbalance_l1 (FEATURE_NAMES order)
+    w[4] = 1e-5; // imbalance_l1 (v2 FEATURE_NAMES order)
     RidgeModel {
         weights: w,
         intercept: 0.0,

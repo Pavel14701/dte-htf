@@ -81,6 +81,23 @@ pub struct PfillSizingConfig {
     /// documented on the engine). Defensive clamps at use site: NaN/±inf
     /// degrade to 0.5, values outside `[0, 1]` are clamped.
     pub p_ref_warmup: f64,
+    /// Toxic-flow avoidance (TFA) engine rule (default **false**,
+    /// plan-pinned — ships dark like `enabled`). Independent of `enabled`:
+    /// when true **and** a [`PFillModel`](dte_pricing::PFillModel) is
+    /// attached, each book event applies the reviewer's rule
+    /// «P(Fill) > 0.8 но mark_out < 0 → отменить до филла» at the
+    /// production-strategy level. A side is **triggered** when the
+    /// engine's adverse-correction state is toxic (`AdverseState` mean
+    /// mark-out < 0 — the P5 rolling window that also drives Shield) AND
+    /// one of its RESTING orders predicts a fill probability above 0.8 at
+    /// its own price. A triggered side is cancelled before it can fill and
+    /// stays latched dark — no re-placement — **until the adverse state
+    /// clears** (the P5 lift rule; the existing Shield machinery owns the
+    /// regime, the rule only masks the wanted-quote slot). Nothing resting
+    /// on a side → nothing to do for it. The reduce-only Flatten side is
+    /// never triggered nor suppressed (risk reduction is not throttled).
+    /// With the flag off, behavior is bit-identical to the legacy engine.
+    pub pfill_tfa_enabled: bool,
 }
 
 impl Default for PfillSizingConfig {
@@ -90,6 +107,7 @@ impl Default for PfillSizingConfig {
             size_floor: 0.2,
             p_ref_window_ms: 900_000,
             p_ref_warmup: 0.5,
+            pfill_tfa_enabled: false,
         }
     }
 }
@@ -193,6 +211,8 @@ mod tests {
         assert_eq!(p.size_floor, 0.2);
         assert_eq!(p.p_ref_window_ms, 900_000);
         assert_eq!(p.p_ref_warmup, 0.5);
+        // TFA engine rule: ships dark too (independent of `enabled`).
+        assert!(!p.pfill_tfa_enabled);
     }
 
     #[test]
