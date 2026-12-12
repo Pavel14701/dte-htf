@@ -35,11 +35,14 @@
 //!    the [`Strategy`] trait: production runs [`SignalStrategy`]
 //!    (default), the dry-run/test harness runs [`NoOpStrategy`] — which
 //!    never acts, so manual orders rest untouched across cycles.
-//! 8. **Gates** — per `Action::PlaceLimit`: kill gate →
-//!    [`check_place`] (position/notional/open-orders; violations increment
+//! 8. **Gates** — per `Action::PlaceLimit`: [`IdempotencyGuard`] (layer
+//!    1: a duplicate `clOrdId` is rejected before anything is touched;
+//!    the reservation is released again if a later gate refuses — only
+//!    ledger-accepted placements keep it) → kill gate → [`check_place`]
+//!    (position/notional/open-orders; violations increment
 //!    [`PipelineStats::risk_blocks`], nothing is sent) →
-//!    [`OrderLedger::place`] (monotone id, `clOrdId` idempotency; any
-//!    ledger error increments [`PipelineStats::oms_errors`]). Paper venue
+//!    [`OrderLedger::place`] (layer 2, monotone id, `clOrdId` index; any
+//!    error increments [`PipelineStats::oms_errors`]). Paper venue
 //!    acks instantly (`PendingNew → New`). `Cancel` is an instant two-phase
 //!    cancel (request + ack); a cancel that loses against a fill is a
 //!    counted `AlreadyFilled` race outcome, not a crash.
@@ -56,7 +59,11 @@
 //! Decision state consumes no wall clock: fills, kill switch and stats are
 //! pure functions of the event stream (same input → same
 //! [`PipelineStats`], pinned by `determinism_smoke`). The wall clock is
-//! used only for recorder rotation timestamps and the runtime budget.
+//! used only for recorder rotation timestamps, the runtime budget, and
+//! the `created_at` stamp of a manual order placed **before the first
+//! event** (review R4.3 — there is no event time yet, and epoch-0 must
+//! never leak into markout/gate math; in production `ts_local_ns` is
+//! unix-receipt ns, so the two clocks agree).
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -72,7 +79,7 @@ use dte_core::book::Side;
 use dte_core::events::{BookUpdate, FeedEvent, SnapshotKind};
 use dte_core::fixed::Tick;
 use dte_core::OrderBook;
-use dte_oms::{OmsError, Order, OrderLedger, OrderStatus};
+use dte_oms::{IdempotencyGuard, OmsError, Order, OrderLedger, OrderStatus};
 use dte_recorder::{Recorder, RecorderConfig};
 use dte_risk::{check_place, KillSwitch, PositionLimits};
 use dte_strategy::{apply_book_to, wire_from_sim, SignalStrategy, StrategyConfig};
@@ -137,6 +144,17 @@ pub enum RunMode {
     /// Real placements via Bybit REST. NOT implemented in v0 —
     /// [`Pipeline`] construction fails with [`PipelineError::LiveNotImplemented`].
     Live,
+}
+
+impl RunMode {
+    /// Canonical lowercase name (CLI spelling) — what startup logs print.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RunMode::Paper => "paper",
+            RunMode::Live => "live",
+        }
+    }
 }
 
 /// Pipeline configuration. Money/qty fields are integers (raw fixed
@@ -368,6 +386,12 @@ struct SymbolRunner<S: EventSource, St: Strategy> {
     last_signal: Option<f64>,
     book: OrderBook,
     ledger: OrderLedger,
+    /// Layer-1 idempotency (`clOrdId` reservations) consulted before any
+    /// gate/ledger effect — see [`SymbolRunner::try_place`]. Stamps are
+    /// the placement-time ns (event clock; wall clock pre-data), so a
+    /// retention gc could later run against the same horizon as the
+    /// ledger's.
+    guard: IdempotencyGuard,
     limits: PositionLimits,
     kill: KillSwitch,
     /// `true` once the trigger-time flatten (cancel-all) was issued.
@@ -382,10 +406,27 @@ struct SymbolRunner<S: EventSource, St: Strategy> {
     /// Latest book mid (raw), the mark-to-market price.
     last_mid_raw: Option<i64>,
     /// Last event's sim time (ns) — order `created_at_ns`, kill clock.
-    last_event_ns: i64,
+    /// `None` = **no market event processed yet** (review R4.3: the
+    /// pre-data state must never read as epoch-0/1970; pre-data manual
+    /// orders are stamped from the placement call instead).
+    last_event_ns: Option<i64>,
     clordid_seq: u64,
     /// Rebuilt from the ledger before every strategy call.
     open_view: Vec<OpenOrderView>,
+}
+
+impl<S: EventSource> SymbolRunner<S, SignalStrategy> {
+    /// Swap the model (strategy + observability). Startup-only seam:
+    /// rebuilding the strategy resets its feature/mark-out state — call
+    /// before the first `poll_cycle`. A model swap needs a model-driven
+    /// strategy, hence the [`SignalStrategy`] runner only.
+    fn set_model(&mut self, model: RidgeModel) {
+        self.obs_model = model.clone();
+        // train-serve parity: the strategy gets the SAME per-symbol
+        // FeatureConfig (tick!) as the observability extractor
+        self.strategy = SignalStrategy::new(self.strategy_cfg, model, self.feat_cfg.clone());
+        self.last_signal = None;
+    }
 }
 
 impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
@@ -414,6 +455,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
             last_signal: None,
             book: OrderBook::new(),
             ledger: OrderLedger::new(),
+            guard: IdempotencyGuard::new(),
             limits,
             kill: KillSwitch::default(),
             kill_handled: false,
@@ -422,7 +464,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
             realized_quote_e10: 0,
             equity_peak_e10: 0,
             last_mid_raw: None,
-            last_event_ns: 0,
+            last_event_ns: None,
             clordid_seq: 0,
             open_view: Vec::new(),
         }
@@ -458,7 +500,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
                 self.last_mid_raw = Some(mid_x2 / 2);
             }
         }
-        self.last_event_ns = sim.ts_local_ns();
+        self.last_event_ns = Some(sim.ts_local_ns());
 
         // (4) Observability: the same projection the strategy consumes.
         let wire = wire_from_sim(&sim);
@@ -484,8 +526,12 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
             book: &self.book,
             position_raw: self.position_raw,
             open_orders: &self.open_view,
-            sim_time_ns: self.last_event_ns,
-            next_order_id: self.ledger.stats().placed + 1,
+            // the event's own sim time — the runner clock is always set
+            // by now (`last_event_ns` above); the ledger hands out the id
+            // the next accepted place will receive (R4.1: O(1), no
+            // explicit arithmetic on counters)
+            sim_time_ns: sim.ts_local_ns(),
+            next_order_id: self.ledger.next_order_id(),
         };
         let actions = self.strategy.on_event(&ctx);
 
@@ -509,7 +555,12 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
                 // the order either way (documented simplification).
                 self.clordid_seq += 1;
                 let cl_ord_id = format!("{}-{:08}", self.meta.name, self.clordid_seq);
-                let _ = self.try_place(&cl_ord_id, side, price_raw, qty_raw, stats);
+                // strategy actions always run inside `process_item`, after
+                // the event clock was set — hence the `expect`
+                let placed_at_ns = self
+                    .last_event_ns
+                    .expect("strategy actions run after the event clock is set");
+                let _ = self.try_place(&cl_ord_id, side, price_raw, qty_raw, placed_at_ns, stats);
             }
             Action::Cancel { order_id } => self.cancel_order(order_id, stats),
             Action::CancelAll => {
@@ -527,23 +578,42 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
     }
 
     /// The single placement path (strategy actions and manual orders):
-    /// shape check → kill gate → [`check_place`] → [`OrderLedger::place`]
-    /// → instant paper ack. Errors are counted in `stats` and returned.
+    /// guard (layer 1) → shape check → kill gate → [`check_place`] →
+    /// [`OrderLedger::place`] (layer 2) → instant paper ack. Errors are
+    /// counted in `stats` and returned.
+    ///
+    /// Layer 1, the [`IdempotencyGuard`], is consulted FIRST (review
+    /// R4.2): a duplicate `clOrdId` is rejected before the ledger — and
+    /// before every other gate — is touched. The reservation is released
+    /// again whenever a later step refuses the order, so a blocked
+    /// attempt never burns the id; only ledger-accepted placements keep
+    /// it. `placed_at_ns` stamps the order record, the guard reservation
+    /// and the paper ack: the event clock for strategy actions, the
+    /// placement wall clock for pre-data manual orders (R4.3).
     fn try_place(
         &mut self,
         cl_ord_id: &str,
         side: Side,
         price_raw: i64,
         qty_raw: i64,
+        placed_at_ns: i64,
         stats: &mut PipelineStats,
     ) -> Result<u64, PipelineError> {
+        // Layer 1 — pre-send idempotency (duplicate ⇒ reject, ledger
+        // untouched; the ledger's `DuplicateClOrdId` stays layer 2).
+        if !self.guard.check_and_insert(cl_ord_id, placed_at_ns) {
+            stats.oms_errors += 1;
+            return Err(PipelineError::Oms(OmsError::DuplicateClOrdId));
+        }
         if price_raw <= 0 || qty_raw <= 0 {
+            self.guard.release(cl_ord_id);
             stats.orders_rejected += 1;
             return Err(PipelineError::InvalidOrder(
                 "price_raw and qty_raw must be > 0",
             ));
         }
         if self.kill.is_triggered() {
+            self.guard.release(cl_ord_id);
             stats.risk_blocks += 1;
             return Err(PipelineError::RiskBlocked(
                 "kill switch triggered — placements disabled".to_string(),
@@ -560,6 +630,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
             open_orders,
         );
         if let Some(reason) = check.reason {
+            self.guard.release(cl_ord_id);
             stats.risk_blocks += 1;
             return Err(PipelineError::RiskBlocked(reason.to_string()));
         }
@@ -568,7 +639,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
             side,
             price_raw,
             qty_raw,
-            self.last_event_ns,
+            placed_at_ns,
         )) {
             Ok(id) => {
                 stats.orders_placed += 1;
@@ -579,6 +650,8 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
                 Ok(id)
             }
             Err(e) => {
+                // reservation rolled back: nothing was accepted anywhere
+                self.guard.release(cl_ord_id);
                 stats.oms_errors += 1;
                 Err(PipelineError::Oms(e))
             }
@@ -748,18 +821,6 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
     }
 }
 
-impl<S: EventSource> SymbolRunner<S, SignalStrategy> {
-    /// Swap the model (strategy + observability). Startup-only seam:
-    /// rebuilding the strategy resets its feature/mark-out state — call
-    /// before the first `poll_cycle`. A model swap needs a model-driven
-    /// strategy, hence the [`SignalStrategy`] runner only.
-    fn set_model(&mut self, model: RidgeModel) {
-        self.obs_model = model.clone();
-        self.strategy = SignalStrategy::new(self.strategy_cfg, model);
-        self.last_signal = None;
-    }
-}
-
 /// One fill applied to the position triple
 /// `(position_raw, avg_entry_raw, realized_quote_e10)` — pure integer
 /// state update (weighted-average entry; realized PnL on the reducing
@@ -906,9 +967,19 @@ impl<S: EventSource> Pipeline<S, SignalStrategy> {
         sources: Vec<(String, S)>,
     ) -> Result<Pipeline<S, SignalStrategy>, PipelineError> {
         let strategy_cfg = strategy_cfg_of(&cfg);
-        let strategies = (0..sources.len())
-            .map(|_| SignalStrategy::new(strategy_cfg, zero_signal_model()))
-            .collect::<Vec<_>>();
+        let strategies = cfg
+            .symbols
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let meta = symbol_meta(name, i);
+                Ok(SignalStrategy::new(
+                    strategy_cfg,
+                    zero_signal_model(),
+                    feature_cfg_of(&meta)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, PipelineError>>()?;
         Pipeline::with_strategies(cfg, sources, strategies)
     }
 
@@ -1069,10 +1140,30 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
             .and_then(|r| r.last_signal)
     }
 
-    /// Operator/manual order entry through the full gate chain (kill →
-    /// risk → OMS). Caller supplies the `cl_ord_id`, so a duplicate
-    /// surfaces as [`OmsError::DuplicateClOrdId`] — the idempotency gate
-    /// (`oms_rejects_duplicate`).
+    /// Resting-order view for `symbol` (the same snapshot strategies see
+    /// via [`EventCtx::open_orders`]) — diagnostics/manual-entry support;
+    /// `None` for an unknown symbol.
+    #[must_use]
+    pub fn open_orders(&self, symbol: &str) -> Option<Vec<OpenOrderView>> {
+        self.runners
+            .iter()
+            .find(|r| r.meta.name == symbol)
+            .map(|r| r.open_view.clone())
+    }
+
+    /// Operator/manual order entry through the full gate chain (guard →
+    /// kill → risk → OMS). Caller supplies the `cl_ord_id`, so a
+    /// duplicate surfaces as [`OmsError::DuplicateClOrdId`] from the
+    /// guard layer before the ledger is touched (R4.2).
+    ///
+    /// Timing (review R4.3): an order placed **after** the first market
+    /// event is stamped with that event clock; one placed **before any
+    /// data** is stamped with the placement wall clock — the only honest
+    /// time available, and never epoch-0, so markout/gate math cannot
+    /// schedule on 1970 times. In production `ts_local_ns` is
+    /// unix-receipt ns, so the two clocks agree; offline tests use small
+    /// synthetic stamps where the wall-clock seed is inert (the harness
+    /// strategy consumes no timestamps).
     pub fn place_manual(
         &mut self,
         symbol: &str,
@@ -1087,7 +1178,13 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
             .iter()
             .position(|r| r.meta.name == symbol)
             .ok_or(PipelineError::Config("unknown symbol"))?;
-        self.runners[idx].try_place(cl_ord_id, side, price_raw, qty_raw, stats)
+        let placed_at_ns = self.runners[idx].last_event_ns.unwrap_or_else(unix_ns_now);
+        let res =
+            self.runners[idx].try_place(cl_ord_id, side, price_raw, qty_raw, placed_at_ns, stats);
+        // keep the resting-order view truthful between cycles (it is
+        // otherwise rebuilt per event in `process_item`)
+        self.runners[idx].rebuild_open_view();
+        res
     }
 
     /// Finalize the run: fsync and close every recorder archive (dropping
@@ -1113,6 +1210,20 @@ fn strategy_cfg_of(cfg: &PipelineConfig) -> StrategyConfig {
         alpha: cfg.alpha,
         ..StrategyConfig::default()
     }
+}
+
+/// Per-symbol feature config. Review C2: the tick must come from the
+/// instrument table (`SymbolMeta::tick_raw`), never from
+/// `FeatureConfig::default()` — its 0.01 placeholder is a train-serve
+/// skew on every non-ETH-class symbol (BTC tick is 10× larger). All
+/// other knobs keep the design defaults.
+fn feature_cfg_of(meta: &SymbolMeta) -> Result<FeatureConfig, PipelineError> {
+    let tick = Tick::from_raw(meta.tick_raw)
+        .map_err(|_| PipelineError::Config("invalid tick in symbol metadata table"))?;
+    Ok(FeatureConfig {
+        tick,
+        ..FeatureConfig::default()
+    })
 }
 
 /// Config validation shared by both constructors (fail loud, never

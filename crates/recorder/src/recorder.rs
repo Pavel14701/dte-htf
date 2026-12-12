@@ -68,6 +68,13 @@ pub struct Recorder {
     /// not a duplicate.
     last_seq_from_marker: bool,
     active: Option<ActiveFile>,
+    /// Review R5.2: set when `open()` seeds the last archive file for
+    /// continued appending — the seed carries its ORIGINAL
+    /// `created_unix_ns`, so the FIRST post-resume record must run the
+    /// duration rotation check before buffering (one-shot, see
+    /// `write_wire`; the standing per-stream R3 rotation contract is
+    /// unaffected).
+    seed_needs_rotation_check: bool,
     /// Archive ledger: every `.dte` file of this symbol in the data dir,
     /// in creation order. `RecordInfo::file_seq` indexes into this vector.
     files: Vec<PathBuf>,
@@ -121,6 +128,7 @@ impl Recorder {
             last_seq_from_marker: false,
             active: None,
             files: recovery.files,
+            seed_needs_rotation_check: false,
             cfg,
         };
 
@@ -143,6 +151,10 @@ impl Recorder {
                 idx_buf,
             });
             rec.last_seq = seed.stream_seq;
+            // Review R5.2: the seed file's duration may already have
+            // expired before the first post-resume record — defer the
+            // one-shot check to that record (see write_wire).
+            rec.seed_needs_rotation_check = true;
         }
         Ok(rec)
     }
@@ -280,6 +292,17 @@ impl Recorder {
         dup_check: bool,
         now_unix_ns: i64,
     ) -> io::Result<RecordInfo> {
+        // Review R5.2: ONE-SHOT duration check on the FIRST record after
+        // a recovery-seeded resume. The seed file carries its ORIGINAL
+        // `created_unix_ns` — if its duration already expired, the first
+        // record must rotate first, not buffer into the stale file.
+        // Deliberately NOT a per-record check: the standing R3 contract
+        // (rotation on the event boundary AFTER the threshold-crossing
+        // event) is pinned by `time_based_rotation` and must not change.
+        if self.seed_needs_rotation_check {
+            self.seed_needs_rotation_check = false;
+            self.maybe_rotate(now_unix_ns)?;
+        }
         // R1: dedup is on-read (replay validator). The recorder writes
         // duplicates as-is (zero-loss) and only counts them. Markers
         // advance the tracker without counting: the first book event equal

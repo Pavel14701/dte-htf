@@ -190,8 +190,15 @@ fn main() {
     }
     pipeline.set_max_runtime_secs(args.max_runtime_secs);
 
+    // Review R4.4: print the ACTUAL run mode — a hardcoded `mode=paper`
+    // would lie the day RunMode::Live lands.
+    let mode_str = match args.cfg.mode {
+        RunMode::Paper => "paper",
+        RunMode::Live => "live",
+    };
     eprintln!(
-        "dte-runner: mode=paper testnet={} symbols={} data_dir={} stop_file={}",
+        "dte-runner: mode={} testnet={} symbols={} data_dir={} stop_file={}",
+        mode_str,
         args.cfg.testnet,
         args.cfg.symbols.join(","),
         args.cfg.data_dir.display(),

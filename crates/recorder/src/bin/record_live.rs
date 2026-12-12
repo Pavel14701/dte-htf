@@ -9,6 +9,12 @@
 //!   Ctrl+C loses at most the un-flushed buffered events of the current
 //!   chunk, which the next open discards loudly).
 //!
+//! Review R5.1 decision: NO signal handler is installed on purpose —
+//! Windows console ctrl handling requires unsafe FFI and no new
+//! dependencies are allowed. The graceful contract is the `STOP` file
+//! (the supervisor checks it); Ctrl+C / console close take the kill-safe
+//! path above and lose at most one buffered chunk.
+//!
 //! ```sh
 //! cargo run -p dte-recorder --bin record_live --release -- \
 //!   --data-dir data/live --symbols BTCUSDT,ETHUSDT \

@@ -211,3 +211,55 @@ fn time_based_rotation() {
     assert_eq!(expected, 11);
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// Review R5.2: resume-after-idle must run the duration rotation check
+/// BEFORE the first append. Recovery seeds the last file as active with
+/// its ORIGINAL `created_unix_ns`; the wire format has no EOF marker, so
+/// a graceful close still resumes into that file. The first record after
+/// a long gap must therefore rotate first and land in a FRESH file —
+/// the old code buffered the event into the stale seed file and only
+/// then rotated, flushing the tick into the expired file.
+#[test]
+fn resume_after_idle_rotates_before_first_append() {
+    let dir = temp_dir("resume-idle-rotation");
+    let cfg = RecorderConfig {
+        max_file_bytes: 1 << 40,          // size never triggers
+        max_file_duration_ns: 50_000_000, // 50 ms
+        chunk_events: 8,
+        ..RecorderConfig::new(dir.clone())
+    };
+    // Session 1: one event at t0, graceful close. No EOF marker exists,
+    // so recovery will seed file #0 for continued appending.
+    let mut rec = Recorder::open(cfg.clone()).expect("open");
+    let mut feed = SyntheticFeed::new(VenueId(1), 11);
+    let (item, t0) = synthetic_item(&mut feed);
+    rec.record(&item, t0).expect("record");
+    rec.close().expect("close");
+
+    // Session 2: reopen + a record 200 ms later — 4× the file duration
+    // past file #0's creation. The duration check must fire first.
+    let mut rec = Recorder::open(cfg).expect("reopen");
+    let (item, _) = synthetic_item(&mut feed);
+    let info = rec
+        .record(&item, t0 + 200_000_000)
+        .expect("record after idle");
+    assert_eq!(
+        info.file_seq, 1,
+        "first post-idle record must land in a fresh file"
+    );
+    rec.close().expect("close");
+
+    let files = list_dte_files(&dir);
+    assert_eq!(files.len(), 2, "stale seed file must have rotated");
+    assert_eq!(
+        verify_file(&files[0]).total_events(),
+        1,
+        "session-1 record stays in file #0"
+    );
+    assert_eq!(
+        verify_file(&files[1]).total_events(),
+        1,
+        "post-idle record in file #1"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
