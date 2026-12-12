@@ -8,7 +8,7 @@
 //!
 //! | from | `on_ack` | fill event | `on_cancel` | `on_reject` |
 //! |---|---|---|---|---|
-//! | `PendingNew` | → `New` | invalid (anomaly) | → `Cancelled` | → `Rejected` |
+//! | `PendingNew` | → `New` | → `PartialFill` / `Filled`* (venue ordering, R2.2) | → `Cancelled` | → `Rejected` |
 //! | `New` | invalid | → `PartialFill` / `Filled`* | → `PendingCancel` | → `Rejected` |
 //! | `PartialFill` | invalid | → `PartialFill` / `Filled`* or `on_fill` → `Filled` | → `PendingCancel` | → `Rejected` |
 //! | `PendingCancel` | invalid | → `PartialFill` / `Filled`* (fill wins the race) | → `Cancelled` (ack) | → `Rejected` |
@@ -17,8 +17,16 @@
 //! | `Rejected` | invalid | invalid | invalid | invalid |
 //!
 //! \* via `on_partial_fill(q)`: accumulation reaches `qty` ⇒ `Filled`.
-//! There is **no `New → Filled` shortcut**: `on_fill` on a `New` order is
-//! an [`OmsError::InvalidTransition`] — a full fill must be observed as a
+//! The `PendingNew` fill edge encodes the **venue-ordering assumption**
+//! (review R2.2): on crypto venues the private-WS fill of an aggressive
+//! order can arrive before (or without) the `New` ack, so a fill must not
+//! be dropped just because no ack has been seen. A *late* ack after such
+//! a fill is an [`OmsError::InvalidTransition`] (the order can never go
+//! back to the zero-filled `New`).
+//!
+//! There is **no `New → Filled` shortcut** (and none from `PendingNew`):
+//! `on_fill` on a `New`/`PendingNew` order is an
+//! [`OmsError::InvalidTransition`] — a full fill must be observed as a
 //! fill event (`on_partial_fill(qty)`), keeping "position = sum of fills"
 //! literal.
 

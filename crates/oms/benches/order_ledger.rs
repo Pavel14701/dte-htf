@@ -6,9 +6,11 @@
 //!   is rebuilt whenever it grows past a cap so insert stays O(log n)
 //!   and the measurement does not turn into a memory benchmark;
 //! * `open_orders_scan_1000` — the cancel-all gate read
-//!   («cancel-all ≠ 0, пока не подтверждено») over 1000 open orders;
-//! * `reconcile_1000_vs_901` — venue snapshot diff with one
-//!   missing-venue and one missing-local order.
+//!   («cancel-all ≠ 0, пока не подтверждено») over 1000 open orders
+//!   (O(1) incremental counter, R2.1 — kept next to the scan for
+//!   comparison);
+//! * `reconcile_1000_vs_901` — venue snapshot diff keyed by echoed
+//!   `clOrdId` (R2.3) with one missing-venue and one missing-local row.
 //!
 //! The ledger is an offline/order-path structure (it allocates — Strings,
 //! Vecs — by design); no zero-alloc gate applies here, the numbers just
@@ -16,7 +18,7 @@
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion};
 use dte_core::book::Side;
-use dte_oms::{reconcile, Order, OrderLedger};
+use dte_oms::{reconcile, Order, OrderLedger, VenueOrderReport};
 
 /// xorshift64* — workspace PRNG convention (integer-only, portable).
 struct Xorshift(u64);
@@ -98,15 +100,24 @@ fn bench_open_orders(c: &mut Criterion) {
 
 fn bench_reconcile(c: &mut Criterion) {
     let led = seeded(4, 1_000);
-    // venue shows 900 of our 1000 (100 missing-venue) plus one foreign
-    // order (one missing-local)
-    let mut venue: Vec<(u64, String)> = led
+    // venue echoes 900 of our 1000 clOrdIds (100 missing-venue) plus one
+    // foreign order (one missing-local); rows carry the venue's own
+    // string orderId as ancillary data (R2.3 input shape)
+    let mut venue: Vec<VenueOrderReport> = led
         .open_orders()
         .into_iter()
         .take(900)
-        .map(|o| (o.order_id, "New".to_string()))
+        .map(|o| VenueOrderReport {
+            cl_ord_id: o.client_order_id.clone(),
+            venue_order_id: format!("V-{}", o.order_id),
+            venue_status: "New".to_string(),
+        })
         .collect();
-    venue.push((999_999, "Filled".to_string()));
+    venue.push(VenueOrderReport {
+        cl_ord_id: "foreign-999999".to_string(),
+        venue_order_id: "V-999999".to_string(),
+        venue_status: "Filled".to_string(),
+    });
     c.bench_function("oms/ledger/reconcile_1000_vs_901", |b| {
         b.iter(|| {
             let rec = reconcile(black_box(&led), black_box(&venue));

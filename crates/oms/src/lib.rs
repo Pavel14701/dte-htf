@@ -32,11 +32,20 @@
 //!
 //! ```text
 //! PendingNew → New → PartialFill → Filled
-//!     │          │        │
-//!     │          └─→ PendingCancel ─→ Cancelled      (cancel request, then ack)
+//!     │    │     │        │
+//!     │    │     └─→ PendingCancel ─→ Cancelled      (cancel request, then ack)
+//!     │    └──────────────┴─ fills may land on PendingNew too (R2.2: the
+//!     │                     venue's fill can beat the ack — venue ordering)
 //!     └─→ Cancelled                                   (cancel beat the ack)
 //!     (any active state) → Rejected                   (incl. post-trade rejects)
 //! ```
+//!
+//! The `PendingNew` fill edge is the documented **venue-ordering
+//! assumption** (review R2.2): on crypto venues the private-WS fill of an
+//! aggressive order can arrive before (or without) the `New` ack. The
+//! position stays the sum of fills; a late ack on the partially filled
+//! order is a loud [`OmsError::InvalidTransition`]. There is still **no**
+//! `New → Filled` / `PendingNew → Filled` shortcut via `on_fill`.
 //!
 //! A fill on an order with `PendingCancel` **wins the race** — the order
 //! becomes `PartialFill`/`Filled` and the later cancel ack surfaces as
@@ -55,8 +64,9 @@
 //! let mut guard = IdempotencyGuard::new();
 //! let clordid = "ord-1";
 //!
-//! // Send-time idempotency: a timeout retry reuses the same clOrdId.
-//! if guard.check_and_insert(clordid) {
+//! // Send-time idempotency: a timeout retry reuses the same clOrdId
+//! // (the stamp is the caller's monotone ns clock, for retention gc).
+//! if guard.check_and_insert(clordid, 1) {
 //!     let id = ledger
 //!         .place(Order::new(clordid, Side::Bid, 47_684_500, 1_000, 1))
 //!         .unwrap();
@@ -80,4 +90,6 @@ pub use book_ledger::{LedgerStats, OrderLedger};
 pub use error::OmsError;
 pub use idempotency::IdempotencyGuard;
 pub use order::{Order, OrderStatus};
-pub use reconcile::{reconcile, venue_status_of, Mismatch, MismatchKind, Reconciliation};
+pub use reconcile::{
+    reconcile, venue_status_of, Mismatch, MismatchKind, Reconciliation, VenueOrderReport,
+};

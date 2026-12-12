@@ -15,6 +15,11 @@
 //!   with state fully intact (same discipline as `dte-core` book apply).
 //! * **Determinism**: `BTreeMap` only; every iteration is ascending
 //!   `order_id`. No `HashMap`, no floats, no `unsafe`.
+//! * **Bounded retention**: [`OrderLedger::total_open`] is an incremental
+//!   O(1) counter (kept exact at every transition and re-checked by
+//!   [`OrderLedger::check_invariants`]); [`OrderLedger::gc`] evicts old
+//!   terminal orders — with their index entries — so long runs do not
+//!   grow without bound. Open orders are never evicted.
 //!
 //! Counters ([`LedgerStats`]) make race outcomes observable without
 //! treating them as failures — «cancel after fill counts, not errors».
@@ -70,6 +75,10 @@ pub struct OrderLedger {
     reject_reasons: BTreeMap<u64, String>,
     /// Next internal id to hand out (ids start at 1; 0 = unassigned).
     next_order_id: u64,
+    /// Incremental count of open (non-terminal) orders — `total_open()`
+    /// is O(1). Maintained at every status transition and re-checked
+    /// against the scan by [`OrderLedger::check_invariants`].
+    open_count: usize,
     /// Counters.
     stats: LedgerStats,
 }
@@ -82,6 +91,7 @@ impl OrderLedger {
             clordid_index: BTreeMap::new(),
             reject_reasons: BTreeMap::new(),
             next_order_id: 1,
+            open_count: 0,
             stats: LedgerStats::default(),
         }
     }
@@ -146,9 +156,65 @@ impl OrderLedger {
     /// Count of open (non-terminal) orders. **Cancel-all gate**: this is
     /// «≠ 0, пока не подтверждено» — `PendingCancel` still counts until
     /// the venue confirms `Cancelled`.
+    ///
+    /// O(1): an incremental counter maintained at every transition (and
+    /// verified against the scan by [`OrderLedger::check_invariants`] and
+    /// the property gate) — long-run safe to poll per event.
     #[inline]
-    pub fn total_open(&self) -> usize {
-        self.orders.values().filter(|o| o.status.is_open()).count()
+    pub const fn total_open(&self) -> usize {
+        self.open_count
+    }
+
+    /// Internal id the **next** accepted [`OrderLedger::place`] will hand
+    /// out (monotone from 1; never recycled — [`OrderLedger::gc`] frees
+    /// records but not ids). This is the seam the runner publishes to a
+    /// strategy as "the id the next place will receive"
+    /// (`dte-backtester::EventCtx::next_order_id`): a strategy can derive
+    /// ids for several places as `n, n+1, …`; ids are burned on rejects.
+    #[inline]
+    pub const fn next_order_id(&self) -> u64 {
+        self.next_order_id
+    }
+
+    /// Bounded retention (review R2.1): evict **terminal** orders created
+    /// before `cutoff_ns`, together with their `clOrdId` index entries and
+    /// stored reject reasons. Returns the number of evicted orders.
+    ///
+    /// * Open orders are **never** evicted — the cancel-all gate and
+    ///   reconciliation need them, however old they are.
+    /// * The cutoff is measured against [`Order::created_at_ns`] — the
+    ///   only monotone local timestamp the ledger records — so callers
+    ///   typically pass `now − retain_window`: an order is retained while
+    ///   `created_at_ns ≥ now − window`. A window must therefore exceed
+    ///   the worst-case order residence for "recently terminal" to mean
+    ///   what it says.
+    /// * Ids are never recycled: `next_order_id()` is untouched.
+    ///
+    /// # Idempotency-window tradeoff (documented, deliberate)
+    /// Evicting an order frees its `clOrdId`: a later send that reuses the
+    /// evicted id is re-accepted as a *new* order — the ledger no longer
+    /// remembers it (see also [`crate::IdempotencyGuard::gc`], which must
+    /// run with the same cutoff). This is the standard retention tradeoff:
+    /// the venue enforces `orderLinkId` uniqueness for its own live
+    /// orders, so a duplicate is still refused by the venue. Keep the
+    /// window comfortably above the send-retry horizon plus the
+    /// reconciliation period. GC is an explicit offline maintenance step —
+    /// call it from periodic maintenance, never mid-flight between an
+    /// event and its ack.
+    pub fn gc(&mut self, cutoff_ns: i64) -> usize {
+        let doomed: Vec<u64> = self
+            .orders
+            .values()
+            .filter(|o| o.status.is_terminal() && o.created_at_ns < cutoff_ns)
+            .map(|o| o.order_id)
+            .collect();
+        for id in &doomed {
+            if let Some(o) = self.orders.remove(id) {
+                self.clordid_index.remove(&o.client_order_id);
+                self.reject_reasons.remove(id);
+            }
+        }
+        doomed.len()
     }
 
     /// Structural invariants (hold for **any** event sequence, hostile
@@ -206,6 +272,9 @@ impl OrderLedger {
         if self.orders.len() != self.clordid_index.len() {
             return Err("clOrdId index size differs from order set");
         }
+        if self.open_count != self.orders.values().filter(|o| o.status.is_open()).count() {
+            return Err("incremental open-order counter diverged from the scan");
+        }
         for (clordid, id) in &self.clordid_index {
             match self.orders.get(id) {
                 None => return Err("clOrdId index points nowhere"),
@@ -256,6 +325,7 @@ impl OrderLedger {
         self.clordid_index.insert(order.client_order_id.clone(), id);
         self.orders.insert(id, order);
         self.stats.placed += 1;
+        self.open_count += 1; // a placed order starts PendingNew (open)
         Ok(id)
     }
 
@@ -276,18 +346,27 @@ impl OrderLedger {
     /// as a single event is still "sum of fills" — one summand).
     ///
     /// Legal from `New`, `PartialFill` and `PendingCancel` (the fill
-    /// wins the cancel race). A fill before the ack, or on a terminal
-    /// order, is an anomaly: [`OmsError::InvalidTransition`] (or the
-    /// counted [`OmsError::AlreadyFilled`] for duplicate terminal
-    /// fills). A fill past the remaining qty is [`OmsError::Overfill`] —
-    /// nothing mutates.
+    /// wins the cancel race), **and from `PendingNew`**: on crypto
+    /// venues the private-WS fill for an aggressive order can arrive
+    /// before (or without) the `New` ack — venue event ordering is not
+    /// ack-first (review R2.2). The position is still the sum of fills,
+    /// and cancel-after-fill holds through this edge; a *late* ack on the
+    /// now-partially-filled order is the loud anomaly
+    /// ([`OmsError::InvalidTransition`]). A fill on a terminal order is
+    /// [`OmsError::InvalidTransition`] (or the counted
+    /// [`OmsError::AlreadyFilled`] for duplicate terminal fills). A fill
+    /// past the remaining qty is [`OmsError::Overfill`] — nothing
+    /// mutates.
     pub fn on_partial_fill(&mut self, order_id: u64, qty_raw: i64) -> Result<(), OmsError> {
         let from = self.status_of(order_id)?;
         if qty_raw <= 0 {
             return Err(OmsError::InvalidOrder("fill qty must be > 0"));
         }
         match from {
-            OrderStatus::New | OrderStatus::PartialFill | OrderStatus::PendingCancel => {}
+            OrderStatus::PendingNew
+            | OrderStatus::New
+            | OrderStatus::PartialFill
+            | OrderStatus::PendingCancel => {}
             OrderStatus::Filled => return Err(self.already_filled()),
             _ => return Err(self.invalid(from, "fill")),
         }
@@ -310,6 +389,7 @@ impl OrderLedger {
         }
         o.filled_qty_raw = filled;
         o.status = if filled == o.qty_raw {
+            self.open_count -= 1; // every legal source status is open
             OrderStatus::Filled
         } else {
             OrderStatus::PartialFill
@@ -335,6 +415,7 @@ impl OrderLedger {
         let o = self.orders.get_mut(&order_id).expect("checked above");
         o.filled_qty_raw = o.qty_raw;
         o.status = OrderStatus::Filled;
+        self.open_count -= 1; // PartialFill/PendingCancel were open
         self.stats.fills += 1;
         Ok(())
     }
@@ -357,6 +438,9 @@ impl OrderLedger {
         };
         let o = self.orders.get_mut(&order_id).expect("checked above");
         o.status = to;
+        if to == OrderStatus::Cancelled {
+            self.open_count -= 1; // PendingNew/PendingCancel were open
+        }
         self.stats.cancels += 1;
         Ok(())
     }
@@ -373,6 +457,7 @@ impl OrderLedger {
         }
         let o = self.orders.get_mut(&order_id).expect("checked above");
         o.status = OrderStatus::Rejected;
+        self.open_count -= 1; // every legal source status is open
         self.reject_reasons.insert(order_id, reason.to_string());
         self.stats.rejects += 1;
         Ok(())
@@ -649,11 +734,14 @@ mod tests {
     fn cancel_fill_race_glues_correctly() {
         let (mut led, id) = ledger_with_ack();
         led.on_cancel(id).expect("cancel sent (PendingCancel)");
+        assert_eq!(led.total_open(), 1, "PendingCancel still counts as open");
         led.on_partial_fill(id, 250)
             .expect("fill beats the in-flight cancel");
         assert_eq!(led.get(id).unwrap().status, OrderStatus::PartialFill);
+        assert_eq!(led.total_open(), 1);
         led.on_partial_fill(id, QTY - 250).expect("fill completes");
         assert_eq!(led.get(id).unwrap().status, OrderStatus::Filled);
+        assert_eq!(led.total_open(), 0, "Filled left the open set");
         // the cancel ack arrives late: lost the race — counted, position intact
         assert_eq!(led.on_cancel(id), Err(OmsError::AlreadyFilled));
         assert_eq!(led.stats().already_filled, 1);
@@ -756,5 +844,236 @@ mod tests {
         let mut bad2 = led.clone();
         bad2.next_order_id = 1;
         assert!(bad2.check_invariants().is_err());
+        // a drifted incremental open-order counter
+        let mut bad3 = led.clone();
+        bad3.open_count += 1;
+        assert!(bad3.check_invariants().is_err());
+    }
+
+    // R2.2: crypto-venue ordering — a WS fill for an aggressive order can
+    // arrive before (or without) the `New` ack, so `PendingNew →
+    // PartialFill/Filled` must be accepted. Everything else stays linear:
+    // position = sum of fills and cancel-after-fill still hold through the
+    // new edge, a late ack is a loud anomaly, and the `on_fill` no-
+    // shortcut rule is unchanged.
+    #[test]
+    fn fill_before_ack_venue_ordering() {
+        let mut led = OrderLedger::new();
+        let id = led
+            .place(Order::new("fba-1", Side::Bid, PRICE, QTY, 1))
+            .expect("place");
+        led.on_partial_fill(id, 400)
+            .expect("fill before the ack must be accepted (venue ordering)");
+        let o = led.get(id).unwrap();
+        assert_eq!(o.status, OrderStatus::PartialFill);
+        assert_eq!(o.filled_qty_raw, 400);
+        assert_eq!(led.total_open(), 1);
+        led.check_invariants().unwrap();
+        // a late ack cannot rewind a partially filled order: loud anomaly
+        assert!(matches!(
+            led.on_ack(id),
+            Err(OmsError::InvalidTransition {
+                from: OrderStatus::PartialFill,
+                op: "ack"
+            })
+        ));
+        // cancel-after-fill through the new edge: pre-ack fill → cancel
+        // request → ack; the partial fill is preserved
+        led.on_cancel(id).expect("cancel request");
+        assert_eq!(led.get(id).unwrap().status, OrderStatus::PendingCancel);
+        assert_eq!(led.total_open(), 1, "PendingCancel still open");
+        led.on_cancel(id).expect("cancel ack");
+        let o = led.get(id).unwrap();
+        assert_eq!(o.status, OrderStatus::Cancelled);
+        assert_eq!(o.filled_qty_raw, 400, "pre-ack fill survives the cancel");
+        assert_eq!(led.total_open(), 0);
+        led.check_invariants().unwrap();
+
+        // a full fill straight off PendingNew (one event = one summand)
+        let mut led2 = OrderLedger::new();
+        let id2 = led2
+            .place(Order::new("fba-2", Side::Ask, PRICE, QTY, 1))
+            .unwrap();
+        led2.on_partial_fill(id2, QTY)
+            .expect("full fill before ack");
+        assert_eq!(led2.get(id2).unwrap().status, OrderStatus::Filled);
+        assert_eq!(led2.total_open(), 0);
+        // the `on_fill` shortcut stays closed from PendingNew too
+        let mut led3 = OrderLedger::new();
+        let id3 = led3
+            .place(Order::new("fba-3", Side::Bid, PRICE, QTY, 1))
+            .unwrap();
+        assert!(matches!(
+            led3.on_fill(id3),
+            Err(OmsError::InvalidTransition {
+                from: OrderStatus::PendingNew,
+                op: "fill"
+            })
+        ));
+        assert_eq!(led3.get(id3).unwrap().filled_qty_raw, 0);
+        led2.check_invariants().unwrap();
+        led3.check_invariants().unwrap();
+    }
+
+    // R2.1a: `total_open` is an O(1) incremental counter maintained at
+    // every transition — it must always agree with the scan (checked in
+    // `check_invariants` after every event; the proptest re-checks it).
+    #[test]
+    fn open_counter_tracks_transitions() {
+        let mut led = OrderLedger::new();
+        assert_eq!(led.total_open(), 0);
+        let id1 = led
+            .place(Order::new("oc-1", Side::Bid, PRICE, QTY, 1))
+            .expect("place");
+        assert_eq!(led.total_open(), 1);
+        let id2 = led
+            .place(Order::new("oc-2", Side::Ask, PRICE, QTY, 2))
+            .expect("place");
+        assert_eq!(led.total_open(), 2);
+        led.on_ack(id1).expect("ack"); // open → open
+        assert_eq!(led.total_open(), 2);
+        led.on_partial_fill(id1, 400).expect("partial"); // open → open
+        assert_eq!(led.total_open(), 2);
+        led.on_partial_fill(id1, QTY - 400).expect("complete"); // → Filled
+        assert_eq!(led.total_open(), 1);
+        led.on_ack(id2).expect("ack");
+        led.on_cancel(id2).expect("cancel request"); // PendingCancel: open
+        assert_eq!(led.total_open(), 1);
+        led.on_cancel(id2).expect("cancel ack"); // → Cancelled
+        assert_eq!(led.total_open(), 0);
+        // reject path decrements from every active state (PendingNew here)
+        let id3 = led
+            .place(Order::new("oc-3", Side::Bid, PRICE, QTY, 3))
+            .expect("place");
+        assert_eq!(led.total_open(), 1);
+        led.on_reject(id3, "counter test").expect("reject");
+        assert_eq!(led.total_open(), 0);
+        // PendingNew → Filled (R2.2 edge) decrements as well
+        let id4 = led
+            .place(Order::new("oc-4", Side::Bid, PRICE, QTY, 4))
+            .expect("place");
+        assert_eq!(led.total_open(), 1);
+        led.on_partial_fill(id4, QTY).expect("fill before ack");
+        assert_eq!(led.total_open(), 0);
+        // failed events never move the counter
+        assert_eq!(led.on_cancel(id4), Err(OmsError::AlreadyFilled));
+        assert_eq!(led.on_partial_fill(id4, 1), Err(OmsError::AlreadyFilled));
+        assert!(matches!(
+            led.on_ack(id4),
+            Err(OmsError::InvalidTransition {
+                from: OrderStatus::Filled,
+                op: "ack"
+            })
+        ));
+        assert_eq!(led.total_open(), 0);
+        led.check_invariants().unwrap();
+    }
+
+    // R2.1b: bounded retention — `gc(cutoff)` evicts only terminal orders
+    // created before the cutoff, together with their `clOrdId` index
+    // entries and stored reject reasons. Open orders and recent terminals
+    // stay; the open counter stays exact across gc; ids are never reused;
+    // an evicted `clOrdId` becomes re-placeable (the documented
+    // idempotency-window tradeoff — the venue dedups too).
+    #[test]
+    fn gc_evicts_only_old_terminal_orders() {
+        let mut led = OrderLedger::new();
+        // t=1: one order that fills (terminal), one that rests (open)
+        let filled_old = led
+            .place(Order::new("gc-old-filled", Side::Bid, PRICE, QTY, 1))
+            .expect("place");
+        led.on_ack(filled_old).expect("ack");
+        led.on_partial_fill(filled_old, QTY).expect("fill");
+        let open_old = led
+            .place(Order::new("gc-old-open", Side::Ask, PRICE, QTY, 1))
+            .expect("place");
+        led.on_ack(open_old).expect("ack");
+        // t=100: a recent terminal and a recent reject
+        let filled_new = led
+            .place(Order::new("gc-new-filled", Side::Bid, PRICE, QTY, 100))
+            .expect("place");
+        led.on_ack(filled_new).expect("ack");
+        led.on_partial_fill(filled_new, QTY).expect("fill");
+        let rejected_new = led
+            .place(Order::new("gc-new-rejected", Side::Ask, PRICE, QTY, 100))
+            .expect("place");
+        led.on_reject(rejected_new, "gc test reason")
+            .expect("reject");
+
+        assert_eq!(led.len(), 4);
+        assert_eq!(led.total_open(), 1, "only the resting order is open");
+
+        // cutoff 50: evicts exactly the old filled order
+        assert_eq!(led.gc(50), 1);
+        assert_eq!(led.get(filled_old), None, "old terminal evicted");
+        assert_eq!(
+            led.find_by_clordid("gc-old-filled"),
+            None,
+            "clOrdId index entry evicted with the order"
+        );
+        assert_eq!(
+            led.get(open_old).map(|o| o.status),
+            Some(OrderStatus::New),
+            "open orders are never evicted, however old"
+        );
+        assert!(led.get(filled_new).is_some(), "recent terminal survives");
+        assert!(led.get(rejected_new).is_some(), "recent reject survives");
+        assert_eq!(led.total_open(), 1, "counter untouched by gc");
+        led.check_invariants().unwrap();
+
+        // cutoff 200: the remaining terminals go, the open order stays
+        assert_eq!(led.gc(200), 2);
+        assert_eq!(led.len(), 1);
+        assert_eq!(led.get(open_old).map(|o| o.order_id), Some(open_old));
+        assert_eq!(led.total_open(), 1);
+        // the reject reason went with the rejected order
+        assert_eq!(led.reject_reason(rejected_new), None);
+        led.check_invariants().unwrap();
+
+        // ids are never reused after gc; the evicted clOrdId is
+        // re-placeable — the documented idempotency-window tradeoff
+        let reused = led
+            .place(Order::new("gc-old-filled", Side::Bid, PRICE, QTY, 300))
+            .expect("evicted clOrdId is re-placeable after gc");
+        assert_eq!(reused, 5, "next monotone id — gc never recycles ids");
+        assert_eq!(led.total_open(), 2);
+        // no-op gcs
+        assert_eq!(led.gc(1_000), 0);
+        assert_eq!(OrderLedger::new().gc(10), 0);
+        led.check_invariants().unwrap();
+    }
+
+    // R4.1: `next_order_id()` is the id the NEXT accepted place will
+    // receive — the seam the runner publishes to strategies
+    // (`EventCtx::next_order_id`).
+    #[test]
+    fn next_order_id_is_the_next_place_id() {
+        let mut led = OrderLedger::new();
+        assert_eq!(led.next_order_id(), 1, "ids start at 1");
+        let id = led
+            .place(Order::new("nid-1", Side::Bid, PRICE, QTY, 1))
+            .expect("place");
+        assert_eq!(id, 1);
+        assert_eq!(led.next_order_id(), 2);
+        let id2 = led
+            .place(Order::new("nid-2", Side::Ask, PRICE, QTY, 2))
+            .expect("place");
+        assert_eq!(id2, 2);
+        assert_eq!(led.next_order_id(), 3);
+        // rejected shapes hand out no id
+        assert!(led.place(Order::new("", Side::Bid, PRICE, QTY, 3)).is_err());
+        assert_eq!(led.next_order_id(), 3);
+        // gc frees records but never recycles ids
+        led.on_ack(id).unwrap();
+        led.on_partial_fill(id, QTY).unwrap(); // Filled
+        assert_eq!(led.gc(10), 1);
+        assert_eq!(led.get(id), None);
+        assert_eq!(led.next_order_id(), 3);
+        assert_eq!(
+            led.place(Order::new("nid-3", Side::Bid, PRICE, QTY, 3))
+                .unwrap(),
+            3
+        );
+        assert_eq!(led.next_order_id(), 4);
     }
 }
