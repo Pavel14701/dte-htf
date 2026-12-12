@@ -30,7 +30,7 @@ fn oracle(
         return Some(LimitViolation::PositionExceeded);
     }
     let notional = (qty as i128).abs() * price as i128;
-    if notional > limits.max_notional_usd as i128 * 1_000_000 {
+    if notional > limits.max_notional_raw as i128 * 1_000_000 {
         return Some(LimitViolation::NotionalExceeded);
     }
     if open_orders >= limits.max_orders_per_symbol {
@@ -54,13 +54,13 @@ proptest! {
         qty in -1_000_000_000i64..=1_000_000_000,
         price in 0i64..=100_000_000_000_000,             // up to $1e10
         max_pos in 0i64..=1_000_000_000,
-        max_notional_usd in 0i64..=10_000_000_000_000,   // up to $1e9
+        max_notional_raw in 0i64..=10_000_000_000_000,   // up to $1e9
         max_orders in 0u32..=600,
         open_orders in 0u32..=1_000,
     ) {
         let limits = PositionLimits {
             max_position_raw: max_pos,
-            max_notional_usd,
+            max_notional_raw,
             max_orders_per_symbol: max_orders,
             ..PositionLimits::default()
         };
@@ -82,7 +82,7 @@ proptest! {
         // A passing check must satisfy every individual condition.
         if check.passed {
             prop_assert!((pos as i128 + qty as i128).abs() <= max_pos as i128);
-            prop_assert!((qty as i128).abs() * price as i128 <= max_notional_usd as i128 * 1_000_000);
+            prop_assert!((qty as i128).abs() * price as i128 <= max_notional_raw as i128 * 1_000_000);
             prop_assert!(open_orders < max_orders);
         }
     }

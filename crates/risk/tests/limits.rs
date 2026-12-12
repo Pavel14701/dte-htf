@@ -47,14 +47,14 @@ fn position_limit_blocks_at_cap() {
 }
 
 /// Gate: an order whose notional `|qty| · price` exceeds
-/// `max_notional_usd` is rejected with `NotionalExceeded`; the boundary
+/// `max_notional_raw` is rejected with `NotionalExceeded`; the boundary
 /// is inclusive (notional == cap passes).
 #[test]
 fn notional_limit_works() {
     // Per-order cap $100_000 → USDT × 1e-4. Position cap raised to 10
     // BTC so only the notional check is exercised in this gate.
     let limits = PositionLimits {
-        max_notional_usd: 1_000_000_000,
+        max_notional_raw: 1_000_000_000,
         max_position_raw: 10_000_000,
         ..PositionLimits::default()
     };
@@ -76,7 +76,7 @@ fn notional_limit_works() {
     // passes. (Position cap raised to 2 BTC so only the notional check
     // is exercised.)
     let eq_cap = PositionLimits {
-        max_notional_usd: 476_845_000,
+        max_notional_raw: 476_845_000,
         max_position_raw: 2_000_000,
         ..PositionLimits::default()
     };
@@ -86,7 +86,7 @@ fn notional_limit_works() {
     );
     // One raw unit (1e-10 USDT) over the exact cap → reject.
     let over_by_one = PositionLimits {
-        max_notional_usd: 476_844_999,
+        max_notional_raw: 476_844_999,
         max_position_raw: 2_000_000,
         ..PositionLimits::default()
     };

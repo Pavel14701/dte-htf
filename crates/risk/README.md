@@ -38,13 +38,13 @@ backtests), no `HashMap` (the exposure tracker iterates a sorted
 | Field | Default | Source |
 |---|---|---|
 | `max_position_raw` | `20_000` (0.02 BTC, qty scale 1e-6) | Этап III.3.1 self-cap sizing |
-| `max_notional_usd` | `500_000_000` ($50k per order, USDT × 1e-4) | on-exchange capital cap, `docs/venue.md` §10 |
+| `max_notional_raw` | `500_000_000` ($50k per order, USDT × 1e-4) | on-exchange capital cap, `docs/venue.md` §10 |
 | `max_orders_per_symbol` | `500` | Bybit active-order cap, `docs/venue.md` §5 |
 | `max_drawdown_pct` | `2.0` (%) | `HTF_PLAN` III.3.2 |
 | `drawdown_velocity_secs` | `30` (s) | `HTF_PLAN` III.3.2 ("-2% за 30 секунд → стоп") |
 
 Unit bridges (exact integer math): per-order notional `|qty|·price` is in
-1e-10 USDT; `max_notional_usd` (USDT × 1e-4) is bridged with a `×10⁶`
+1e-10 USDT; `max_notional_raw` (USDT × 1e-4) is bridged with a `×10⁶`
 multiply. The equity curve may be passed in the backtester's x2-mid
 domain — drawdown *ratios* are invariant to a constant scale of both
 axes.
@@ -53,7 +53,7 @@ axes.
 
 ```
 1. |pos + qty| > max_position_raw          → PositionExceeded
-2. |qty| · price > max_notional_usd × 10⁶  → NotionalExceeded
+2. |qty| · price > max_notional_raw × 10⁶  → NotionalExceeded
 3. open_orders ≥ max_orders_per_symbol     → MaxOrders
 ```
 
@@ -124,7 +124,7 @@ gross = Σ |nᵢ|        ρ → 1 scenario: every position loses together
 concentration = gross / net   (∞ for a fully hedged book)
 ```
 
-Limits (especially `max_notional_usd` style caps and the venue exposure
+Limits (especially `max_notional_raw` style caps and the venue exposure
 budget) must be validated against **gross**, not net — under correlation
 stress "independent" positions become one position
 (`HTF_PLAN` III.3.3).

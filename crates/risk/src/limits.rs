@@ -17,7 +17,7 @@
 //!   buy, negative = sell (a reducing order therefore always passes the
 //!   position check — a risk gate must never block a de-risking flow).
 //! * `price_raw` — quote currency, raw fixed units (scale 1e-4).
-//! * `max_notional_usd` — USDT × 1e-4 (price scale). The per-order
+//! * `max_notional_raw` — raw fixed-point notional (1e-4 USDT scale; renamed from max_notional_raw per review K4: the name claimed USD but the value is raw). The per-order
 //!   notional `|qty|·price` lives at scale 1e-10 USDT (1e-6 · 1e-4);
 //!   the limit is bridged with an exact `×10⁶` integer multiply.
 //! * equity samples — `i128`, caller's domain (`SimReport` uses x2-mid);
@@ -26,7 +26,7 @@
 //! ## Check order (fixed precedence, deterministic)
 //!
 //! 1. [`LimitViolation::PositionExceeded`] — `|pos + qty| > max_position_raw`;
-//! 2. [`LimitViolation::NotionalExceeded`] — `|qty|·price > max_notional_usd`;
+//! 2. [`LimitViolation::NotionalExceeded`] — `|qty|·price > max_notional_raw`;
 //! 3. [`LimitViolation::MaxOrders`] — `open_orders ≥ max_orders_per_symbol`
 //!    (Bybit caps active orders at 500/symbol, `docs/venue.md` §5).
 //!
@@ -45,7 +45,7 @@ pub struct PositionLimits {
     /// Max `|position|` in base-coin raw units (0.02 BTC = `20_000`).
     pub max_position_raw: i64,
     /// Max notional per order, USDT × 1e-4 (price scale).
-    pub max_notional_usd: i64,
+    pub max_notional_raw: i64,
     /// Max active orders per symbol (Bybit: 500, `docs/venue.md` §5).
     pub max_orders_per_symbol: u32,
     /// Drawdown kill threshold, percent from peak equity (2.0 = -2%).
@@ -61,7 +61,7 @@ impl Default for PositionLimits {
     fn default() -> Self {
         PositionLimits {
             max_position_raw: 20_000,      // 0.02 BTC at qty scale 1e-6
-            max_notional_usd: 500_000_000, // $50k/order (on-exchange cap, venue.md §10)
+            max_notional_raw: 500_000_000, // $50k/order (on-exchange cap, venue.md §10)
             max_orders_per_symbol: 500,    // Bybit active-order cap, venue.md §5
             max_drawdown_pct: 2.0,         // HTF_PLAN III.3.2
             drawdown_velocity_secs: 30,    // HTF_PLAN III.3.2
@@ -75,7 +75,7 @@ impl Default for PositionLimits {
 pub enum LimitViolation {
     /// `|pos + qty|` would exceed `max_position_raw`.
     PositionExceeded,
-    /// `|qty| · price` would exceed `max_notional_usd`.
+    /// `|qty| · price` would exceed `max_notional_raw`.
     NotionalExceeded,
     /// Equity drawdown (depth or velocity) breached the kill threshold.
     DrawdownKilled,
@@ -151,7 +151,7 @@ pub fn check_place(
     // Per-order notional at 1e-10 USDT; limit bridged exactly ×10⁶
     // (USDT × 1e-4 → 1e-10 USDT). |i64| · |i64| < 2¹²⁶ — no overflow.
     let notional = (qty_raw as i128).abs() * price_raw as i128;
-    let notional_cap = limits.max_notional_usd as i128 * 1_000_000;
+    let notional_cap = limits.max_notional_raw as i128 * 1_000_000;
     if notional > notional_cap {
         return LimitCheck::fail(LimitViolation::NotionalExceeded);
     }
