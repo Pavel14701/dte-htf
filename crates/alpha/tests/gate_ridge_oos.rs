@@ -1486,8 +1486,11 @@ struct SymRow {
 /// maxDD(huber) ≤ maxDD(ridge) on the POOLED series. Mechanical asserts
 /// only: fold-fit determinism (inside [`extract_and_fit`]), pooled lengths
 /// equal, fills > 10 per model — plus the CONTROL CHECK pinning the Ridge
-/// α2 pooled Sharpe/fills to the committed values (11.145 / 285), proving
-/// the Stage-G harness changes left the Ridge path bit-identical.
+/// α2 pooled Sharpe/fills to the post-fix re-measured values (−1.546 /
+/// 597; the pre-fix committed numbers 11.145 / 285 were measured on the
+/// buggy stack — equity double-count C1 + stale-book features N3 — see
+/// the 2026-12-12 review re-measure), proving harness changes leave the
+/// Ridge path bit-identical.
 ///
 /// ```sh
 /// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/live" \
@@ -1737,17 +1740,19 @@ fn gate_huber_vs_ridge() {
     );
     assert!(fills_ridge > 10, "ridge quoting never engaged");
     assert!(fills_huber > 10, "huber quoting never engaged");
-    // CONTROL CHECK: the Ridge α2 path must still reproduce the committed
-    // gate numbers exactly (pooled Sharpe +11.145 at the 3-dp print
-    // precision, 285 pooled fills) — proof the Stage-G harness changes left
-    // the Ridge path bit-identical.
+    // CONTROL CHECK: the Ridge α2 path must still reproduce the POST-FIX
+    // re-measured gate numbers exactly (2026-12-12 review re-measure:
+    // pooled Sharpe −1.546 at 3-dp print precision, 597 pooled fills;
+    // the pre-fix 11.145 / 285 were artifacts of the C1 equity bug and
+    // the N3 stale-book features) — proof harness changes left the
+    // Ridge path bit-identical on the corrected stack.
     assert_eq!(
-        fills_ridge, 285,
-        "control: committed Ridge α2 pooled fills changed"
+        fills_ridge, 597,
+        "control: post-fix Ridge α2 pooled fills changed"
     );
     assert!(
-        (s_ridge - 11.145).abs() < 5e-4,
-        "control: committed Ridge α2 pooled Sharpe 11.145, got {s_ridge}"
+        (s_ridge - (-1.546)).abs() < 5e-4,
+        "control: post-fix Ridge α2 pooled Sharpe −1.546, got {s_ridge}"
     );
 }
 
@@ -1933,7 +1938,8 @@ struct SymP6 {
 /// non-empty train-fit / train-calib / OOS split with both classes in
 /// each, refit determinism (bit-identical model, Δc AND probabilities),
 /// and the CONTROL CHECK — pooled α2 fill records must equal the
-/// committed gate number 285, proving the P6 instrumentation left quoting
+/// post-fix re-measured gate number 597 (pre-fix 285 was measured on
+/// the buggy stack), proving the P6 instrumentation left quoting
 /// behavior bit-identical.
 ///
 /// ```sh
@@ -2300,12 +2306,13 @@ fn gate_pfill_calibration() {
         n_pos_test > 0 && n_pos_test < n_test,
         "both classes needed in test (AUC undefined otherwise)"
     );
-    // CONTROL CHECK: the instrumented quoter must reproduce the committed
-    // gate's pooled α2 fill records exactly (285) — proof the P6 logging
-    // left quoting behavior bit-identical (cf. `gate_huber_vs_ridge`).
+    // CONTROL CHECK: the instrumented quoter must reproduce the post-fix
+    // re-measured gate's pooled α2 fill records exactly (597; the pre-fix
+    // 285 was measured on the buggy stack — cf. `gate_huber_vs_ridge`) —
+    // proof the P6 logging left quoting behavior bit-identical.
     assert_eq!(
-        total_fill_records, 285,
-        "control: committed Ridge α2 pooled fill records changed"
+        total_fill_records, 597,
+        "control: post-fix Ridge α2 pooled fill records changed"
     );
 }
 
