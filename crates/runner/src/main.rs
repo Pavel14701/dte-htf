@@ -28,6 +28,8 @@ struct Args {
     testnet: bool,
     max_runtime_secs: Option<u64>,
     model_json: Option<PathBuf>,
+    watchdog_addr: Option<String>,
+    watchdog_hb_ms: u64,
     cfg: PipelineConfig,
 }
 
@@ -45,6 +47,10 @@ FLAGS:
   --mainnet                      Bybit production endpoints
   --max-runtime-secs <N>         stop after N seconds of wall time
   --model-json <path>            RidgeModel::to_json file (default: zero-signal model, no orders)
+  --watchdog-addr <ip:port>      dte-watchdog control channel (default: OFF — without it the
+                                 runner is bit-identical to the pre-watchdog behavior;
+                                 docs/watchdog_design.md W.2)
+  --watchdog-hb-ms <N>           watchdog heartbeat cadence, ms (default: 250)
   --delta-raw <i>                quote half-spread, raw price units (default: 500)
   --position-cap-raw <i>         strategy inventory cap, raw qty units (default: 20000)
   --qty-per-quote-raw <i>        per-quote order size, raw qty units (default: 5000)
@@ -55,6 +61,7 @@ FLAGS:
   -h, --help                     this help
 
 Graceful stop: create the file <data-dir>/STOP (content ignored).
+Watchdog stand-down release: create the file <data-dir>/WATCHDOG_ACK (W.4).
 ";
 
 /// Parse `argv` into [`Args`]; `Err(message)` exits with code 2.
@@ -66,6 +73,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         testnet: true,
         max_runtime_secs: None,
         model_json: None,
+        watchdog_addr: None,
+        watchdog_hb_ms: 250,
         cfg: PipelineConfig::default(),
     };
     let mut i = 1usize;
@@ -115,6 +124,10 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 let v = value()?;
                 out.model_json = Some(PathBuf::from(v));
             }
+            "--watchdog-addr" => out.watchdog_addr = Some(value()?),
+            "--watchdog-hb-ms" => {
+                out.watchdog_hb_ms = parse_int(&value()?, "--watchdog-hb-ms")?;
+            }
             "--delta-raw" => out.cfg.delta_raw = parse_int(&value()?, "--delta-raw")?,
             "--position-cap-raw" => {
                 out.cfg.position_cap_raw = parse_int(&value()?, "--position-cap-raw")?
@@ -140,6 +153,8 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     out.cfg.symbols = out.symbols.clone();
     out.cfg.mode = out.mode;
     out.cfg.testnet = out.testnet;
+    out.cfg.watchdog_addr = out.watchdog_addr.clone();
+    out.cfg.watchdog_hb_ms = out.watchdog_hb_ms;
     Ok(out)
 }
 

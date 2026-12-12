@@ -54,6 +54,35 @@
 //! | [`RunMode::Paper`] | OMS ledger + archive only; fills simulated from public trades | default, gate harness |
 //! | [`RunMode::Live`] | Bybit REST `POST /v5/order/create` | **not implemented** — construction fails |
 //!
+//! ## Watchdog contour (Этап III.3.2, second risk line — OFF by default)
+//!
+//! With [`PipelineConfig::watchdog_addr`] set, the pipeline owns a
+//! [`WatchdogClient`] (heartbeat thread + bounded command inbox,
+//! [`crate::watchdog_client`]). Per `docs/watchdog_design.md` W.2/W.4:
+//!
+//! * **Control-plane > strategy**: commands are drained at the TOP of
+//!   [`Pipeline::poll_cycle`], before any market event (same priority as
+//!   Gap/Backpressure in the feed). `CANCEL_ALL` cancels every resting
+//!   order through the ledger; `FLATTEN` additionally places a
+//!   reduce-only marketable order at the touch (paper: instant fill at
+//!   its own limit via the ledger path — the documented simplified
+//!   model); `SHUTDOWN` stops the loop at the cycle boundary
+//!   (`SHUTDOWN_OK` answers the watchdog); `DRILL` is logged (its
+//!   escalations arrive as regular commands).
+//! * **One journal, two lines of defense (W.4)**: watchdog events latch
+//!   the same kill surface the in-process `dte-risk` kill switch uses —
+//!   [`Pipeline::kill_reason`] returns the watchdog reason and
+//!   placements are blocked exactly like post-kill placements
+//!   (de-risking flows excepted).
+//! * **STAND_DOWN latch (W.4)**: the `STAND_DOWN` status forces Flat —
+//!   resting orders cancelled, strategy stage suppressed, no requoting —
+//!   until an explicit operator ack: the **`WATCHDOG_ACK` file** in the
+//!   data dir (chosen over an `ACK` command so the ack survives a runner
+//!   restart and is auditable on disk; create it, content ignored).
+//! * **Default OFF is bit-identical**: without `--watchdog-addr` no
+//!   client exists and `poll_cycle` takes the legacy path untouched
+//!   (pinned by the `watchdog_off_bit_identical` gate).
+//!
 //! ## Determinism
 //!
 //! Decision state consumes no wall clock: fills, kill switch and stats are
@@ -63,13 +92,19 @@
 //! the `created_at` stamp of a manual order placed **before the first
 //! event** (review R4.3 — there is no event time yet, and epoch-0 must
 //! never leak into markout/gate math; in production `ts_local_ns` is
-//! unix-receipt ns, so the two clocks agree).
+//! unix-receipt ns, so the two clocks agree). The watchdog session is
+//! explicitly excluded from determinism: it is control plane, off by
+//! default, and never touches the decision path when healthy.
 
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::watchdog_client::{HealthSnapshot, WatchdogClient};
+use dte_watchdog::Command;
 
 use dte_alpha::features::{FeatureConfig, FeatureExtractor};
 use dte_alpha::lin::{ModelKind, RidgeModel};
@@ -95,6 +130,13 @@ pub const MAX_ITEMS_PER_CYCLE: usize = 4096;
 /// `<data_dir>/STOP`. Create it (content ignored) for a graceful shutdown;
 /// recorders are finalized by [`Pipeline::shutdown`].
 pub const STOP_FILE_NAME: &str = "STOP";
+
+/// Name of the operator ack file that releases the watchdog stand-down
+/// latch (W.4): `<data_dir>/`[`WATCHDOG_ACK_FILE_NAME`]. Chosen over an
+/// `ACK` wire command so the ack survives a runner restart and stays
+/// auditable on disk. Create it (content ignored) to allow requoting
+/// again after an external stand-down/flatten.
+pub const WATCHDOG_ACK_FILE_NAME: &str = "WATCHDOG_ACK";
 
 /// Metadata the pipeline needs per symbol: registry id (recorder lineage,
 /// `FeedItem::Gap` scoping) and the instrument tick (feature extractor).
@@ -187,6 +229,13 @@ pub struct PipelineConfig {
     pub max_drawdown_pct: f64,
     /// Recorder rotation threshold per `.dte` file (bytes).
     pub max_file_bytes: u64,
+    /// Watchdog control channel address (`"127.0.0.1:9410"`); [`None`]
+    /// (the default) runs watchdog-OFF with bit-identical legacy
+    /// behavior. The runner→watchdog dependency is documented on
+    /// `dte-watchdog` (protocol types only; no cycle).
+    pub watchdog_addr: Option<String>,
+    /// Watchdog heartbeat cadence in ms (W.2: 250 default).
+    pub watchdog_hb_ms: u64,
 }
 
 impl Default for PipelineConfig {
@@ -206,6 +255,8 @@ impl Default for PipelineConfig {
             alpha: 1.0,
             max_drawdown_pct: 2.0,
             max_file_bytes: 512 * 1024 * 1024,
+            watchdog_addr: None,
+            watchdog_hb_ms: 250,
         }
     }
 }
@@ -411,6 +462,17 @@ struct SymbolRunner<S: EventSource, St: Strategy> {
     /// orders are stamped from the placement call instead).
     last_event_ns: Option<i64>,
     clordid_seq: u64,
+    /// Watchdog stand-down latch (W.4): strategy stage suppressed, no
+    /// requoting, until the operator ack file. Set via `STAND_DOWN`.
+    stand_down: bool,
+    /// Watchdog kill journal entry (W.4 — one journal, two lines of
+    /// defense): set by `CANCEL_ALL`/`FLATTEN` commands, surfaced through
+    /// the same [`Pipeline::kill_reason`] surface as the in-process
+    /// kill switch, and gating placements the same way (de-risking
+    /// flows excepted — the flatten path must never self-block).
+    watchdog_kill: Option<String>,
+    /// Watchdog flatten order sequence (per-symbol `clOrdId` space).
+    wd_seq: u64,
     /// Rebuilt from the ledger before every strategy call.
     open_view: Vec<OpenOrderView>,
 }
@@ -466,8 +528,198 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
             last_mid_raw: None,
             last_event_ns: None,
             clordid_seq: 0,
+            stand_down: false,
+            watchdog_kill: None,
+            wd_seq: 0,
             open_view: Vec::new(),
         }
+    }
+
+    /// Watchdog stand-down latch (W.4). Latching ON forces the Flat path:
+    /// every resting order is cancelled once and the strategy stage is
+    /// suppressed (see [`Self::process_item`]); placements stay blocked
+    /// for opens until the operator ack. Releasing only happens through
+    /// [`Pipeline`]'s `WATCHDOG_ACK` file check.
+    fn set_stand_down(&mut self, on: bool, stats: &mut PipelineStats) {
+        match (on, self.stand_down) {
+            (true, false) => {
+                self.stand_down = true;
+                eprintln!(
+                    "dte-runner: watchdog STAND_DOWN latched for {} — Flat path forced \
+                     (releases only via the {} file)",
+                    self.meta.name,
+                    crate::pipeline::WATCHDOG_ACK_FILE_NAME
+                );
+                self.cancel_all_resting(stats);
+            }
+            (false, true) => {
+                self.stand_down = false;
+                eprintln!(
+                    "dte-runner: watchdog stand-down released for {}",
+                    self.meta.name
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// Record a watchdog kill journal entry (W.4): `CANCEL_ALL`/`FLATTEN`
+    /// latches the same kill surface as the in-process switch.
+    fn set_watchdog_kill(&mut self, stage: &str, request_id: &str) {
+        self.watchdog_kill = Some(format!("{stage}:{request_id}"));
+    }
+
+    /// Combined watchdog placement-block reason, if any.
+    fn watchdog_block_reason(&self) -> Option<String> {
+        if let Some(why) = &self.watchdog_kill {
+            return Some(format!("watchdog kill journal: {why}"));
+        }
+        if self.stand_down {
+            return Some("watchdog stand-down latch (awaiting WATCHDOG_ACK)".to_string());
+        }
+        None
+    }
+
+    /// Watchdog health partials for the session snapshot:
+    /// `(position_raw, equity_e10, open_orders, last_event_ns)`.
+    fn health_partial(&self) -> (i64, i128, u32, Option<i64>) {
+        (
+            self.position_raw,
+            self.equity_quote_e10(),
+            u32::try_from(self.ledger.total_open()).unwrap_or(u32::MAX),
+            self.last_event_ns,
+        )
+    }
+
+    /// Cancel every resting order through the ledger (paper-instant
+    /// two-phase cancel per order). The shared implementation of the
+    /// kill-switch flatten, `Action::CancelAll` and the watchdog
+    /// `CANCEL_ALL`/`FLATTEN` commands.
+    fn cancel_all_resting(&mut self, stats: &mut PipelineStats) {
+        let ids: Vec<u64> = self
+            .ledger
+            .open_orders()
+            .iter()
+            .map(|o| o.order_id)
+            .collect();
+        for id in ids {
+            self.cancel_order(id, stats);
+        }
+        self.rebuild_open_view();
+    }
+
+    /// Watchdog FLATTEN (W.3, runner side): cancel all resting orders,
+    /// then zero the position with a reduce-only **marketable** order at
+    /// the opposite touch. Paper semantics (documented simplification):
+    /// the order is placed at the touch price through the normal ledger
+    /// path and fills instantly at its own limit price (the touch) —
+    /// marketable-limit IOC by construction. Without a touch (no book
+    /// data yet) there is nothing to price against: nothing is placed
+    /// and the flatten is a no-op for that symbol (the watchdog-side
+    /// REST flatten remains the real path post-gate).
+    fn watchdog_flatten(&mut self, stats: &mut PipelineStats) {
+        self.cancel_all_resting(stats);
+        // (side, touch price, qty) — sell longs into the bid, buy shorts
+        // back from the ask; zero position is already flat.
+        let plan = if self.position_raw > 0 {
+            Some((
+                Side::Ask,
+                self.book.best_bid().map(|p| p.raw()),
+                self.position_raw,
+            ))
+        } else if self.position_raw < 0 {
+            Some((
+                Side::Bid,
+                self.book.best_ask().map(|p| p.raw()),
+                self.position_raw.abs(),
+            ))
+        } else {
+            None
+        };
+        let Some((side, touch, qty_raw)) = plan else {
+            return;
+        };
+        let Some(price_raw) = touch else {
+            eprintln!(
+                "dte-runner: watchdog flatten for {} skipped — no touch to price against \
+                 (no book data yet)",
+                self.meta.name
+            );
+            return;
+        };
+        self.force_reduce_place(side, price_raw, qty_raw, stats);
+    }
+
+    /// The watchdog's own reduce-only placement path: idempotency guard →
+    /// shape check → ledger → instant paper ack → instant full fill at
+    /// the limit (marketable). Deliberately SKIPS the kill/stand-down
+    /// gates — a de-risking flow must never be blocked by a risk latch
+    /// (the same principle as `check_place`'s reduce exemption); strategy
+    /// and manual placements stay fully gated.
+    fn force_reduce_place(
+        &mut self,
+        side: Side,
+        price_raw: i64,
+        qty_raw: i64,
+        stats: &mut PipelineStats,
+    ) {
+        self.wd_seq += 1;
+        let cl_ord_id = format!("{}-wdf-{:03}", self.meta.name, self.wd_seq);
+        let placed_at_ns = self.last_event_ns.unwrap_or_else(unix_ns_now);
+        if !self.guard.check_and_insert(&cl_ord_id, placed_at_ns) {
+            stats.oms_errors += 1;
+            return;
+        }
+        if price_raw <= 0 || qty_raw <= 0 {
+            self.guard.release(&cl_ord_id);
+            stats.orders_rejected += 1;
+            return;
+        }
+        match self.ledger.place(Order::new(
+            &cl_ord_id,
+            side,
+            price_raw,
+            qty_raw,
+            placed_at_ns,
+        )) {
+            Ok(id) => {
+                stats.orders_placed += 1;
+                if self.ledger.on_ack(id).is_err() {
+                    stats.oms_errors += 1;
+                }
+                // Paper: marketable limit at the touch fills fully and
+                // instantly at its own limit price.
+                let remaining = self
+                    .ledger
+                    .get(id)
+                    .map(|o| o.remaining_qty_raw())
+                    .unwrap_or(0);
+                if remaining > 0 {
+                    match self.ledger.on_partial_fill(id, remaining) {
+                        Ok(()) => {
+                            (
+                                self.position_raw,
+                                self.avg_entry_raw,
+                                self.realized_quote_e10,
+                            ) = apply_fill_state(
+                                self.position_raw,
+                                self.avg_entry_raw,
+                                self.realized_quote_e10,
+                                side,
+                                remaining,
+                                price_raw,
+                            );
+                        }
+                        Err(_) => stats.oms_errors += 1,
+                    }
+                }
+            }
+            Err(_) => {
+                self.guard.release(&cl_ord_id);
+                stats.oms_errors += 1;
+            }
+        }
+        self.rebuild_open_view();
     }
 
     /// One polled item: archive → project → book → signal → fills →
@@ -519,21 +771,27 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
         // (6) Kill switch on event time (deterministic; no wall clock).
         self.check_kill(sim.ts_local_ns(), stats);
 
-        // (7) Strategy via the backtester seam.
+        // (7) Strategy via the backtester seam — SUPPRESSED while the
+        // watchdog stand-down latch is set (W.4: forced Flat path, no
+        // requoting until the operator ack).
         self.rebuild_open_view();
-        let ctx = EventCtx {
-            event: &sim,
-            book: &self.book,
-            position_raw: self.position_raw,
-            open_orders: &self.open_view,
-            // the event's own sim time — the runner clock is always set
-            // by now (`last_event_ns` above); the ledger hands out the id
-            // the next accepted place will receive (R4.1: O(1), no
-            // explicit arithmetic on counters)
-            sim_time_ns: sim.ts_local_ns(),
-            next_order_id: self.ledger.next_order_id(),
+        let actions = if self.stand_down {
+            Vec::new()
+        } else {
+            let ctx = EventCtx {
+                event: &sim,
+                book: &self.book,
+                position_raw: self.position_raw,
+                open_orders: &self.open_view,
+                // the event's own sim time — the runner clock is always set
+                // by now (`last_event_ns` above); the ledger hands out the id
+                // the next accepted place will receive (R4.1: O(1), no
+                // explicit arithmetic on counters)
+                sim_time_ns: sim.ts_local_ns(),
+                next_order_id: self.ledger.next_order_id(),
+            };
+            self.strategy.on_event(&ctx)
         };
-        let actions = self.strategy.on_event(&ctx);
 
         // (8) Gates: risk → OMS, in returned order.
         for action in actions {
@@ -563,17 +821,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
                 let _ = self.try_place(&cl_ord_id, side, price_raw, qty_raw, placed_at_ns, stats);
             }
             Action::Cancel { order_id } => self.cancel_order(order_id, stats),
-            Action::CancelAll => {
-                let ids: Vec<u64> = self
-                    .ledger
-                    .open_orders()
-                    .iter()
-                    .map(|o| o.order_id)
-                    .collect();
-                for id in ids {
-                    self.cancel_order(id, stats);
-                }
-            }
+            Action::CancelAll => self.cancel_all_resting(stats),
         }
     }
 
@@ -621,6 +869,18 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
         }
         // Signed qty: a risk gate must never block a de-risking flow.
         let signed_qty = if side == Side::Bid { qty_raw } else { -qty_raw };
+        // Watchdog latch gate (W.4): the same journal that `kill_reason`
+        // reports blocks new exposure; reducing flows stay open so the
+        // flatten path can never self-block.
+        if let Some(why) = self.watchdog_block_reason() {
+            let reducing = (self.position_raw > 0 && signed_qty < 0)
+                || (self.position_raw < 0 && signed_qty > 0);
+            if !reducing {
+                self.guard.release(cl_ord_id);
+                stats.risk_blocks += 1;
+                return Err(PipelineError::RiskBlocked(why));
+            }
+        }
         let open_orders = u32::try_from(self.ledger.total_open()).unwrap_or(u32::MAX);
         let check = check_place(
             self.position_raw,
@@ -774,15 +1034,7 @@ impl<S: EventSource, St: Strategy> SymbolRunner<S, St> {
         );
         if fired && !self.kill_handled {
             self.kill_handled = true;
-            let ids: Vec<u64> = self
-                .ledger
-                .open_orders()
-                .iter()
-                .map(|o| o.order_id)
-                .collect();
-            for id in ids {
-                self.cancel_order(id, stats);
-            }
+            self.cancel_all_resting(stats);
         }
     }
 
@@ -920,6 +1172,18 @@ fn unix_ns_now() -> i64 {
         .map_or(0, |d| d.as_nanos() as i64)
 }
 
+/// The watchdog session owned by the pipeline when
+/// [`PipelineConfig::watchdog_addr`] is set: the client (heartbeat
+/// thread + command inbox) plus the shared health snapshot the pipeline
+/// refreshes per cycle, and the STAND_DOWN latch state (W.4).
+struct WatchdogSession {
+    client: WatchdogClient,
+    snapshot: Arc<Mutex<HealthSnapshot>>,
+    /// `true` between the `STAND_DOWN` latch and the operator's
+    /// `WATCHDOG_ACK` file.
+    latched: bool,
+}
+
 /// The pipeline: one runner per symbol, cumulative stats, runtime budget.
 ///
 /// Generic over the feed source (`S: EventSource`) — production
@@ -933,6 +1197,11 @@ pub struct Pipeline<S: EventSource, St: Strategy = SignalStrategy> {
     stats: PipelineStats,
     started_at: Instant,
     max_runtime: Option<Duration>,
+    /// Watchdog control plane (`None` = OFF — bit-identical legacy path).
+    watchdog: Option<WatchdogSession>,
+    /// Set by the watchdog `SHUTDOWN` command (W.3 row 6): stop at the
+    /// cycle boundary after answering `SHUTDOWN_OK`.
+    watchdog_shutdown: bool,
 }
 
 impl Pipeline<BybitFeed, SignalStrategy> {
@@ -1053,12 +1322,15 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
                 feat_cfg,
             ));
         }
+        let watchdog = build_watchdog_session(&cfg)?;
         Ok(Pipeline {
             runners,
             cfg,
             stats: PipelineStats::default(),
             started_at: Instant::now(),
             max_runtime: None,
+            watchdog,
+            watchdog_shutdown: false,
         })
     }
 
@@ -1071,7 +1343,16 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
     /// One iteration: drain every symbol's queue (bounded by
     /// [`MAX_ITEMS_PER_CYCLE`] per symbol), then return the cumulative
     /// [`PipelineStats`]. Non-blocking when the feeds are drained.
+    ///
+    /// Control-plane order (W.2): when the watchdog session is on, its
+    /// commands are drained and executed FIRST — ahead of any strategy
+    /// work, exactly like Gap/Backpressure in the feed; the health
+    /// snapshot is refreshed after the drain so the heartbeat thread
+    /// reports the post-cycle state.
     pub fn poll_cycle(&mut self) -> Result<PipelineStats, PipelineError> {
+        if self.watchdog.is_some() {
+            self.poll_watchdog_control();
+        }
         for runner in &mut self.runners {
             let mut drained = 0usize;
             while drained < MAX_ITEMS_PER_CYCLE {
@@ -1083,13 +1364,150 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
                 drained += 1;
             }
         }
+        if self.watchdog.is_some() {
+            self.refresh_watchdog_snapshot();
+        }
         Ok(self.stats)
     }
 
-    /// Stop conditions: the stop file (`<data_dir>/STOP`) exists, or the
-    /// runtime budget (if set) is exhausted.
+    /// Drain and execute watchdog commands + latch bookkeeping (W.2/W.4).
+    /// Never fails: watchdog control problems are logged, counted and
+    /// left to the watchdog-side escalation (a control-plane hiccup must
+    /// not take down the event loop).
+    fn poll_watchdog_control(&mut self) {
+        // (1) Latch release: the operator ack file (W.4, chosen seam —
+        // survives a runner restart, auditable on disk).
+        let ack = self.cfg.data_dir.join(WATCHDOG_ACK_FILE_NAME);
+        let session = match self.watchdog.as_mut() {
+            Some(s) => s,
+            None => return,
+        };
+        if session.latched && ack.exists() {
+            session.latched = false;
+            let stats = &mut self.stats;
+            for runner in &mut self.runners {
+                runner.set_stand_down(false, stats);
+            }
+            eprintln!(
+                "dte-runner: watchdog stand-down released via {} (requoting allowed again)",
+                ack.display()
+            );
+        }
+        // (2) STAND_DOWN status → latch (exactly once per received flag).
+        if session.client.take_stand_down() {
+            session.latched = true;
+            let stats = &mut self.stats;
+            for runner in &mut self.runners {
+                runner.set_stand_down(true, stats);
+            }
+        }
+        // (3) Commands, in arrival order; every executed command is
+        // acked with its request_id (the drill's reaction datum, W.6).
+        for cmd in session.client.drain_commands() {
+            match cmd {
+                Command::CancelAll { request_id } => {
+                    eprintln!(
+                        "dte-runner: watchdog CANCEL_ALL ({request_id}) — cancelling all \
+                         resting orders, kill journal latched"
+                    );
+                    let stats = &mut self.stats;
+                    for runner in &mut self.runners {
+                        runner.cancel_all_resting(stats);
+                        runner.set_watchdog_kill("cancel_all", &request_id);
+                    }
+                    session.client.send_cmd_ack(&request_id);
+                }
+                Command::Flatten { request_id } => {
+                    eprintln!(
+                        "dte-runner: watchdog FLATTEN ({request_id}) — cancel + reduce-only \
+                         flatten at the touch, kill journal latched"
+                    );
+                    let stats = &mut self.stats;
+                    for runner in &mut self.runners {
+                        runner.watchdog_flatten(stats);
+                        runner.set_watchdog_kill("flatten", &request_id);
+                    }
+                    session.client.send_cmd_ack(&request_id);
+                }
+                Command::Shutdown => {
+                    eprintln!("dte-runner: watchdog SHUTDOWN — stopping at the cycle boundary");
+                    session.client.send_shutdown_ok();
+                    self.watchdog_shutdown = true;
+                }
+                Command::Drill => {
+                    eprintln!(
+                        "dte-runner: watchdog DRILL — escalation ladder incoming (its \
+                         actions arrive as regular commands)"
+                    );
+                }
+            }
+        }
+        if session.client.dropped_commands() > 0 || session.client.send_failures() > 0 {
+            eprintln!(
+                "dte-runner: watchdog channel anomalies: dropped={} send_failures={} sent={}",
+                session.client.dropped_commands(),
+                session.client.send_failures(),
+                session.client.sent(),
+            );
+        }
+    }
+
+    /// Refresh the shared health snapshot the heartbeat thread
+    /// serializes (session-level aggregates + derived regime tag; the
+    /// boundary doc lives on [`crate::watchdog_client`]).
+    fn refresh_watchdog_snapshot(&mut self) {
+        let Some(session) = &self.watchdog else {
+            return;
+        };
+        let mut position_raw = 0i64;
+        let mut equity_e10 = 0i128;
+        let mut open_orders = 0u32;
+        let mut last_event_ns = 0i64;
+        for runner in &self.runners {
+            let (pos, eq, open, ev) = runner.health_partial();
+            position_raw += pos;
+            equity_e10 += eq;
+            open_orders = open_orders.saturating_add(open);
+            last_event_ns = last_event_ns.max(ev.unwrap_or(0));
+        }
+        let tag = if session.latched {
+            "stand_down"
+        } else if position_raw != 0 {
+            "position"
+        } else if open_orders > 0 {
+            "quoting"
+        } else {
+            "flat"
+        };
+        let mut snap = session.snapshot.lock().expect("watchdog snapshot poisoned");
+        snap.sim_ts_ns = last_event_ns;
+        snap.last_event_ns = last_event_ns;
+        snap.regime_tag = tag.to_string();
+        snap.position_raw = position_raw;
+        snap.equity_e10 = equity_e10;
+        snap.open_orders = open_orders;
+    }
+
+    /// Test/drill seam (see [`WatchdogClient::set_heartbeat_enabled`]):
+    /// wedge or unwedge the heartbeat producer while keeping the command
+    /// inbox live — the W.1 "hung runner" model the fire-drill gates
+    /// drive. No-op when the watchdog is OFF. Production code never
+    /// calls this.
+    pub fn set_watchdog_heartbeats_enabled(&mut self, enabled: bool) {
+        if let Some(session) = &self.watchdog {
+            session.client.set_heartbeat_enabled(enabled);
+        }
+    }
+
+    /// Stop conditions: the stop file (`<data_dir>/STOP`) exists, the
+    /// runtime budget (if set) is exhausted, or the watchdog sent
+    /// `SHUTDOWN` (W.3 row 6 — the runner answered `SHUTDOWN_OK` and
+    /// stops at this cycle boundary).
     #[must_use]
     pub fn is_done(&self) -> bool {
+        if self.watchdog_shutdown {
+            return true;
+        }
         if self.cfg.data_dir.join(STOP_FILE_NAME).exists() {
             return true;
         }
@@ -1121,13 +1539,36 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
             .map(|r| r.kill.is_triggered())
     }
 
-    /// Kill-switch trigger reason for `symbol` (empty while healthy).
+    /// Kill journal reason for `symbol` (W.4 — one journal, two lines of
+    /// defense): the in-process kill switch reason when triggered,
+    /// otherwise the watchdog kill journal entry (`watchdog: stage:rid`),
+    /// otherwise the stand-down latch note; empty while healthy.
     #[must_use]
     pub fn kill_reason(&self, symbol: &str) -> Option<String> {
         self.runners
             .iter()
             .find(|r| r.meta.name == symbol)
-            .map(|r| r.kill.reason().to_string())
+            .map(|r| {
+                if r.kill.is_triggered() {
+                    r.kill.reason().to_string()
+                } else if let Some(why) = &r.watchdog_kill {
+                    format!("watchdog: {why}")
+                } else if r.stand_down {
+                    "watchdog: stand_down latch (awaiting WATCHDOG_ACK)".to_string()
+                } else {
+                    String::new()
+                }
+            })
+    }
+
+    /// Whether `symbol` is latched by the watchdog (stand-down or kill
+    /// journal entry); `None` for an unknown symbol.
+    #[must_use]
+    pub fn is_watchdog_latched(&self, symbol: &str) -> Option<bool> {
+        self.runners
+            .iter()
+            .find(|r| r.meta.name == symbol)
+            .map(|r| r.stand_down || r.watchdog_kill.is_some())
     }
 
     /// Latest observability signal (predicted mid return fraction) for
@@ -1189,13 +1630,54 @@ impl<S: EventSource, St: Strategy> Pipeline<S, St> {
 
     /// Finalize the run: fsync and close every recorder archive (dropping
     /// without `shutdown` discards the still-buffered tail — the recorder
-    /// contract), return the final cumulative stats.
-    pub fn shutdown(self) -> Result<PipelineStats, PipelineError> {
+    /// contract), stop the watchdog heartbeat thread, return the final
+    /// cumulative stats.
+    pub fn shutdown(mut self) -> Result<PipelineStats, PipelineError> {
+        if let Some(session) = self.watchdog.as_mut() {
+            session.client.stop();
+        }
         for runner in self.runners {
             runner.recorder.close().map_err(PipelineError::Io)?;
         }
         Ok(self.stats)
     }
+}
+
+/// Build the watchdog session for `cfg.watchdog_addr` (`Ok(None)` =
+/// OFF). Connect failures are FATAL (`PipelineError::Io`): the runner
+/// refuses to trade without its requested second line of defense —
+/// degrading silently would defeat the watchdog's purpose (W.1).
+fn build_watchdog_session(cfg: &PipelineConfig) -> Result<Option<WatchdogSession>, PipelineError> {
+    let Some(addr) = cfg.watchdog_addr.as_ref() else {
+        return Ok(None);
+    };
+    let session_id = format!("r{}-{}", unix_ns_now(), std::process::id());
+    let snapshot = Arc::new(Mutex::new(HealthSnapshot {
+        session_id: session_id.clone(),
+        ..HealthSnapshot::default()
+    }));
+    let initial = snapshot
+        .lock()
+        .expect("fresh watchdog snapshot poisoned")
+        .clone();
+    let client = WatchdogClient::connect(
+        addr,
+        initial,
+        Duration::from_millis(cfg.watchdog_hb_ms.max(1)),
+    )
+    .map_err(|e| {
+        eprintln!("dte-runner: watchdog connect to {addr} failed: {e}");
+        PipelineError::Io(e)
+    })?;
+    eprintln!(
+        "dte-runner: watchdog channel connected to {addr} (session {session_id}, hb {} ms)",
+        cfg.watchdog_hb_ms
+    );
+    Ok(Some(WatchdogSession {
+        client,
+        snapshot,
+        latched: false,
+    }))
 }
 
 /// The [`StrategyConfig`] every symbol runs under, built from
@@ -1253,6 +1735,16 @@ fn validate_config(cfg: &PipelineConfig) -> Result<(), PipelineError> {
     }
     if !cfg.alpha.is_finite() {
         return Err(PipelineError::Config("alpha must be finite"));
+    }
+    if cfg
+        .watchdog_addr
+        .as_ref()
+        .is_some_and(|a| a.trim().is_empty())
+    {
+        return Err(PipelineError::Config("watchdog_addr must not be empty"));
+    }
+    if cfg.watchdog_addr.is_some() && cfg.watchdog_hb_ms == 0 {
+        return Err(PipelineError::Config("watchdog_hb_ms must be > 0"));
     }
     Ok(())
 }

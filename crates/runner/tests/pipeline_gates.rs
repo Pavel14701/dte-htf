@@ -112,6 +112,8 @@ fn biased_model() -> RidgeModel {
 /// Paper config for one symbol; `qty_per_quote_raw = 0` keeps the
 /// default quoting stage silent so gate tests isolate the manual path
 /// (manual-path tests additionally run the [`NoOpStrategy`] stage).
+/// Watchdog fields stay at their defaults (OFF — bit-identical legacy
+/// behavior); the explicit literals mirror the contract defaults.
 fn cfg_for(dir: &Path, max_drawdown_pct: f64, qty_per_quote_raw: i64) -> PipelineConfig {
     PipelineConfig {
         data_dir: dir.to_path_buf(),
@@ -125,6 +127,8 @@ fn cfg_for(dir: &Path, max_drawdown_pct: f64, qty_per_quote_raw: i64) -> Pipelin
         alpha: 1.0,
         max_drawdown_pct,
         max_file_bytes: 1024 * 1024,
+        watchdog_addr: None,
+        watchdog_hb_ms: 250,
     }
 }
 

@@ -1,0 +1,19 @@
+[package]
+name = "dte-watchdog"
+description = "Out-of-process risk watchdog (Этап III.3.2, second risk line): TCP localhost heartbeat + escalation ladder (STAND_DOWN → CANCEL_ALL → FLATTEN) over its own REST seam, per docs/watchdog_design.md W.1–W.8."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "dte_watchdog"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dte-watchdog"
+path = "src/bin/dte-watchdog.rs"
+
+[dependencies]
+# Intentionally NONE: std only (std::net TCP + std::thread) — the design
+# (W.2) explicitly rejects tokio/async: the watchdog is a tiny, auditable
+# second line of defense, not a hot path.

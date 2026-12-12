@@ -25,6 +25,9 @@ dte-recorder = { path = "../recorder" }
 dte-bybit = { path = "../bybit" }
 dte-venue = { path = "../venue" }
 dte-backtester = { path = "../backtester" }
+# Watchdog wire protocol + client seam (runner → watchdog dependency,
+# documented: dte-watchdog has no internal deps, so no cycle possible).
+dte-watchdog = { path = "../watchdog" }
 serde_json = "1"
 tungstenite = { version = "0.24", features = ["native-tls"] }
 ureq = { version = "2", features = ["native-tls", "json"] }

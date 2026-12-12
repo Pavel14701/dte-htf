@@ -495,6 +495,7 @@ dependencies = [
  "dte-risk",
  "dte-strategy",
  "dte-venue",
+ "dte-watchdog",
  "serde_json",
  "tungstenite",
  "ureq",
@@ -522,6 +523,10 @@ dependencies = [
  "criterion",
  "dte-core",
 ]
+
+[[package]]
+name = "dte-watchdog"
+version = "0.1.0"
 
 [[package]]
 name = "either"
