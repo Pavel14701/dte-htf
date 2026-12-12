@@ -158,16 +158,18 @@
 | III-A runner paper (`dte-runner`) | pipeline BybitFeed→features→model→strategy→risk→OMS-ledger→recorder; paper mode = gate harness; live mode громко падает (post-gate); STOP-файл; ScriptedSource + **NoOpStrategy** harness-типы; генерик strategy stage `Pipeline<S, St = SignalStrategy>` (без dyn) | ✅ 12 тестов (6 unit + 6 гейтов runner_design.md §Гейты), 0 ignored |
 | III.4.7 частично | STOP-файл / kill-safe рестарт (R6), конфиг-проверки на старте pipeline | ✅ базис; hash модельных конфигов — хвост |
 | III.5 rollout gates | `docs/rollout_gates.md` — таблица переходов с числами (budgets.md) и авто-откатами; блокер шагов 1–2: staging VPS Tokyo | ✅ доктаблица (implementation — по мере шагов) |
-| III.3.3 stress | `docs/stress_design.md` контракт S.1–S.6 + реализация: 7 детерминированных сценариев (`backtester/src/scenarios.rs`) + S.4 kill-гейты + S.3 Monte Carlo N=1000 → `docs/stress_scenarios.md`: kill в 4/7 и 100% crash-дровов (тормоз работает), CVaR₅ −154.47$ на якорь $1000, P(Flatten) 0.936; исторические класс — блокер данных (решение владельца) | ✅ синтетика; исторические ⏳ |
+| III.3.3 stress | `docs/stress_design.md` контракт S.1–S.6 + реализация: 7 детерминированных сценариев (`backtester/src/scenarios.rs`) + S.4 kill-гейты + S.3 Monte Carlo N=1000 → `docs/stress_scenarios.md` (пост-фикс числа: kill в 4/7 и 100% crash-дровов, CVaR₅ −128.83$ на якорь $1000, P(Flatten) 0.936); исторические класс — блокер данных (решение владельца) | ✅ синтетика; исторические ⏳ |
+| III.3.2 watchdog (второй рубеж) | **`dte-watchdog`** — 16-й крейт, отдельный процесс: TCP-heartbeat 250 ms (NDJSON v0), эскалация W.3 (STAND_DOWN 750 ms → CANCEL_ALL 2.5 s → FLATTEN 5 s, P0 retry 5 s, idempotent requestId), split-brain guard (второе соединение → REJECT), stand-down latch через WATCHDOG_ACK, единый kill-journal (W.4), RestFallback seam (mock + command-channel; реальный signed REST — post-gate), DRILL-режим с таймингами; 6 гейтов W.7 = 10 тестов (hang→cancel ≤2.5 s; death→cancel+flatten ≤7 s; soak 0 ложных; latch до ack; 3× один id → 1 исполнение; drill timings) | ✅ mock-контур (W.8); живой drill — после staging |
 | III.6.1 ADR | `docs/adr.md` — 6 записей (план: ≥ 5): GLFT, direction-aware MM, fusion, ML-дорога, regimes, VIP0/MM-программа | ✅ |
 | Решение | MM/Pro-заявка отложена (2026-12-11): экономика v1 = сигнальный path при VIP0, fee_tiers.md §3 | ✅ зафиксировано (ADR-0006) |
 
 ### Остаток Этапа III (по плану, в порядке работ)
 
-1. ~~Stress-сценарии по `stress_design.md`~~ — ✅ 2026-12-11 (S.2 ×7 + MC CVaR₅, `docs/stress_scenarios.md`).
-2. Watchdog-супервизор (III.3.2 второй рубеж) — отдельный процесс, REST-фолбэк cancel-all+flatten; design → impl.
+1. ~~Stress-сценарии по `stress_design.md`~~ — ✅ 2026-12-11 (S.2 ×7 + MC CVaR₅, `docs/stress_scenarios.md`; числа пересчитаны 2026-12-12 после багфиксов).
+2. ~~Watchdog-супервизор (III.3.2 второй рубеж)~~ — ✅ 2026-12-12 (`dte-watchdog`, дизайн W.1–W.8 → имплементация, mock-REST контур; живой drill после staging).
 3. Crash recovery / reconcile loop в runner (III.3.5), graceful shutdown.
 4. Observability (III.4.1): structured logs, метрики, alerting — требует рантайм-инфраструктуры.
 5. Staging VPS Tokyo + chrony/PTP → открывает rollout шаги 1–2 (shadow, paper) — решение владельца.
 6. DVC (`git init`), 24h cargo-fuzz (Linux), deployment/secrets/DR (III.4.2–4.9) — по мере приближения к live.
+7. **Rework фичей/сигнала → повторный гейт** (гейт v4 FAIL) — главный открытый путь; live заблокирован до PASS.
 
