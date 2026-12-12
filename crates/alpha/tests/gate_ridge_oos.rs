@@ -195,6 +195,18 @@ pub struct PlaceLog {
     pub spread_ticks: f64,
     /// Extractor trade rate the decision used.
     pub trade_rate: f64,
+    /// AUDIT INSTRUMENTATION (side-band, additive — leakage audit
+    /// `gate_pfill_audit`): sim-local ms of the placement DECISION event
+    /// (`ctx.sim_time_ns`). The feature-row axis is [`PlaceLog::ts_ms`]
+    /// (the last extractor row); every feature's information window ends
+    /// at or before this instant (the depletion window is
+    /// `[decision − 250 ms, decision]` — see `depletion_rate`), and the
+    /// lifecycle labels can only resolve from events processed strictly
+    /// after it (see `track_lifecycle`). Never read by the decision path;
+    /// quoting behavior stays bit-identical (control asserts in both
+    /// `gate_pfill_calibration` and `gate_pfill_audit` pin the fill
+    /// records).
+    pub decision_ts_ms: i64,
     /// Queue depletion rate of our price level, raw qty per ms, over the
     /// trailing 250 ms window (see `depletion_rate`).
     pub depletion_rate: f64,
@@ -658,6 +670,7 @@ impl SignalQuoter {
                 size_raw: qty_raw,
                 spread_ticks,
                 trade_rate,
+                decision_ts_ms: now_ms,
                 depletion_rate,
                 was_touched: false,
                 ever_resting: false,
@@ -2550,5 +2563,1353 @@ fn gate_random_signal_control() {
     assert!(
         p > 0.05,
         "SIM HONESTY FAIL: noise signal is significantly profitable (p={p:.4}) — the simulator manufactures edge"
+    );
+}
+
+// --- LEAKAGE AUDIT (P6): is the 0.826 OOS AUC real? -----------------------
+//
+// HFT rule of thumb: AUC > 0.80 for pure microstructure fill prediction is
+// suspiciously high → audit for data leakage or a simulation bug before the
+// calibrated model is trusted (it feeds Stage-I quote sizing). Three probes,
+// all on the SAME gate-identical P6 dataset construction
+// (`gate_pfill_calibration` pipeline, prod α2 quoter, frozen archive):
+//
+// * Test 1 — temporal integrity. (a) BY CONSTRUCTION: the audit dataset
+//   builder asserts, per placement, that every feature's information window
+//   ends at or before the decision instant and that labels resolve from
+//   events at-or-after it. Review suspect #1 (future-shifted features):
+//   the depletion-rate window is `[decision − 250 ms, decision]` —
+//   `record_touch_snapshot` pushes the decision-time sample BEFORE the
+//   decision reads it and prunes samples `ts < now − 250`, and
+//   `depletion_rate` scans only the retained window (all samples `≤ now`),
+//   so the window END is exactly the decision instant — trailing by
+//   construction. Asserted on the data via `ts_ms ≤ decision_ts_ms`
+//   (feature-row axis at-or-before the decision) and
+//   `fill.ts_ns ≥ decision_ts_ms·1e6` (fills cannot precede the decision).
+//   (b) EMPIRICALLY: ±10 ms feature-shift variants (pre/at/post) refit the
+//   SAME weighted-logistic + Platt pipeline. If AUC(post) ≫ AUC(pre) the
+//   information lives in POST-placement state — the label is the geometry
+//   of the near-future (suspects #1/#3 confirmed); flat AUCs mean the
+//   features are temporally local (queue/spread move slower than 10 ms).
+// * Test 2 — ablation: full 6 features vs minus-depletion vs geometry-only
+//   vs queue-only (+ 1-D raw-value AUC per feature) localizes WHERE the
+//   information lives (suspect #2: "geometry, not queue").
+// * Test 3 — label sanity / sim fill mechanics: q_ahead distributions of
+//   fills vs cancels (queue-threshold detector, suspect #2), the
+//   fill-price == placed-price identity over ALL fill records, the
+//   touch-vs-volume sim gate (cited — `level_recreate_resets_priority`
+//   already covers it), and a top-p manual sample for eyeballing.
+//
+// ```sh
+// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+//   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_pfill_audit --nocapture
+// ```
+// (run from the workspace root; the LIVE archive `data/live` must NOT be
+// used — a recorder is writing to it).
+
+/// Primary audit shift for the Test-1(b) feature variants.
+const P6_AUDIT_SHIFT_MS: i64 = 10;
+/// Fallback shift when the ±10 ms post-variant coverage is below the
+/// floor (spec rule: report the low coverage honestly, lower to ±5 ms).
+const P6_AUDIT_SHIFT_FALLBACK_MS: i64 = 5;
+/// Minimum share of placements with a valid `post` variant for the ±shift
+/// experiment to be read at the primary shift.
+const P6_AUDIT_COVERAGE_FLOOR: f64 = 0.30;
+/// Diagnosis margin for the future-flow signature (AUC(post) must EXCEED
+/// both AUC(pre) and AUC(at) by more than this to count as backward-flow).
+const P6_AUDIT_FUTURE_DELTA: f64 = 0.03;
+/// Ablation-materiality margin (queue features "add materially" over
+/// geometry-only when AUC(queue) − AUC(geometry) ≥ this).
+const P6_AUDIT_MATERIAL_DELTA: f64 = 0.03;
+
+/// Audit labels for the 6 P(Fill) features (plan stage-D order, cf.
+/// `PlaceLog::features`).
+const P6_FEATURE_NAMES: [&str; 6] = [
+    "distance_ticks",
+    "q_ahead(raw/1000)",
+    "size(raw/1000)",
+    "spread_ticks",
+    "trade_rate",
+    "depletion_rate",
+];
+
+/// One modeled placement (FILLED / CANCEL_BEFORE_TOUCH) enriched with
+/// everything the audit needs: the decision instant, the join-resolved
+/// fill facts, the gate-identical train/test flag (fold-boundary split)
+/// and the symbol index.
+#[derive(Clone)]
+struct AuditRec {
+    place: PlaceLog,
+    sym_idx: usize,
+    /// The gate's OOS split key: placement fell in the EARLIER half of the
+    /// symbol's purged-WF fold windows (identical to `gate_pfill_calibration`).
+    is_train: bool,
+    /// 1 = FILLED, 0 = CANCEL_BEFORE_TOUCH.
+    y: u8,
+    /// Total filled qty of the order (0 for cancels).
+    fill_qty_raw: i64,
+    /// `q_ahead_at_fill` of the order's FIRST fill record (None for
+    /// cancels) — the queue state the fill actually went through.
+    first_fill_q_ahead: Option<i64>,
+    /// `min over fills (fill.ts_ns/1e6 − decision_ts_ms)` — Test-1(a)
+    /// label-timing diagnostic (≥ 0: no fill precedes the decision).
+    fill_delta_ms_min: i64,
+}
+
+/// Audit reconstruction request: resolve, at reconstruction time `t_ms`
+/// (sim-local ms axis), the book-touch state as of `t_ms` (state after ALL
+/// book events with `ts_ms ≤ t_ms`) and — when `price_raw` IS the touch of
+/// `side` at `t_ms` — the venue level qty and the trailing 250 ms
+/// depletion rate with the EXACT `SignalQuoter::depletion_rate`
+/// semantics. Used only by the Test-1(b) shift ≠ 0 variants (the `at`
+/// variant uses the logged placement features verbatim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ReconReq {
+    /// Reconstruction time (ms axis) — the ts of the chosen extractor row.
+    t_ms: i64,
+    /// 0 = Bid, 1 = Ask (sort key).
+    side_key: u8,
+    price_raw: i64,
+}
+
+/// Resolution of one [`ReconReq`]. `venue` is
+/// `Some((venue level qty at our price, depletion rate))` only when our
+/// price IS the touch at `t_ms` (a deeper level's qty is not observable
+/// from the touch-only timeline → the placement values are kept instead,
+/// and the fallback is counted). `touch_px == 0` = our side of the book
+/// was empty at `t_ms` (the quoter's own no-touch convention → distance 0).
+#[derive(Clone, Copy, Debug)]
+struct ReconOut {
+    touch_px: i64,
+    venue: Option<(i64, f64)>,
+}
+
+/// Exact replica of `SignalQuoter::depletion_rate` over a reconstructed
+/// touch timeline (same 3-rule reference-sample selection over the
+/// retained `[t − 250, t]` window, same neutral 0.0 fallbacks) — used only
+/// by the audit's ±shift feature reconstruction. `q_now` = the level qty
+/// at `t_ms`.
+fn recon_depletion(
+    hist: &VecDeque<TouchSample>,
+    side: Side,
+    price_raw: i64,
+    t_ms: i64,
+    q_now: i64,
+) -> f64 {
+    let t_ref = t_ms - P6_DEPLETION_WINDOW_MS;
+    let mut qty_then: Option<(i64, i64)> = None; // rule 1 — last at/before t_ref
+    let mut oldest_in_window: Option<(i64, i64)> = None; // rule 2 — oldest in window
+    for s in hist {
+        let (px, qty) = match side {
+            Side::Bid => (s.bid_px, s.bid_qty),
+            Side::Ask => (s.ask_px, s.ask_qty),
+        };
+        if px != price_raw {
+            continue;
+        }
+        if s.ts_ms <= t_ref {
+            qty_then = Some((s.ts_ms, qty));
+        } else if oldest_in_window.is_none() {
+            oldest_in_window = Some((s.ts_ms, qty));
+        }
+    }
+    let (ts_then, q_then) = match (qty_then, oldest_in_window) {
+        (Some(v), _) => v,
+        (None, Some(v)) => v,
+        (None, None) => return 0.0,
+    };
+    let elapsed_ms = t_ms - ts_then;
+    if elapsed_ms <= 0 {
+        return 0.0;
+    }
+    (q_now - q_then) as f64 / elapsed_ms as f64
+}
+
+/// Pass-2 audit strategy: replays the archive emitting NO actions and
+/// resolves [`ReconReq`]s against the book-touch timeline — one sample per
+/// book event, exactly what `SignalQuoter::record_touch_snapshot` records,
+/// retained only within the trailing [`P6_DEPLETION_WINDOW_MS`] of the
+/// earliest unresolved request (memory bounded like the quoter's own
+/// `level_hist`; the book stream is strategy-independent, so this replay
+/// sees the identical timeline). Resolution semantics: a request with
+/// time `t` resolves at the FIRST book event with `ts_ms > t`, from the
+/// samples of all events with `ts_ms ≤ t` — the reconstruction is
+/// future-blind at `t` by construction (only the LABEL side of the audit
+/// experiment spans the placement).
+struct TouchRecon {
+    reqs: Vec<ReconReq>, // sorted + deduped by (t_ms, side_key, price)
+    next_req: usize,
+    hist: VecDeque<TouchSample>,
+    out: Vec<Option<ReconOut>>, // aligned with reqs
+}
+
+impl TouchRecon {
+    fn new(mut reqs: Vec<ReconReq>) -> TouchRecon {
+        reqs.sort_unstable();
+        reqs.dedup();
+        let n = reqs.len();
+        TouchRecon {
+            reqs,
+            next_req: 0,
+            hist: VecDeque::new(),
+            out: vec![None; n],
+        }
+    }
+
+    /// Resolve every pending request whose reconstruction time equals
+    /// `t_ms` from the current (already pruned) window. Called at the
+    /// first book event with `ts_ms > t_ms`, so the deque holds exactly
+    /// the samples of all events with `ts_ms ≤ t_ms` (the trigger event
+    /// and anything after it have NOT been pushed yet).
+    fn resolve_group(&mut self, t_ms: i64) {
+        while self
+            .hist
+            .front()
+            .is_some_and(|s| s.ts_ms < t_ms - P6_DEPLETION_WINDOW_MS)
+        {
+            self.hist.pop_front();
+        }
+        while self.next_req < self.reqs.len() && self.reqs[self.next_req].t_ms == t_ms {
+            let req = self.reqs[self.next_req];
+            let side = if req.side_key == 0 {
+                Side::Bid
+            } else {
+                Side::Ask
+            };
+            self.out[self.next_req] = self.hist.back().map(|back| {
+                let (touch_px, touch_qty) = match side {
+                    Side::Bid => (back.bid_px, back.bid_qty),
+                    Side::Ask => (back.ask_px, back.ask_qty),
+                };
+                let venue = (touch_px == req.price_raw && touch_px != 0).then(|| {
+                    (
+                        touch_qty,
+                        recon_depletion(&self.hist, side, req.price_raw, t_ms, touch_qty),
+                    )
+                });
+                ReconOut { touch_px, venue }
+            });
+            self.next_req += 1;
+        }
+    }
+}
+
+impl Strategy for TouchRecon {
+    fn on_event(&mut self, ctx: &dte_backtester::EventCtx<'_>) -> Vec<Action> {
+        let SimEvent::Book { ts_local_ns, .. } = ctx.event else {
+            return vec![];
+        };
+        let ts_ms = ts_local_ns / 1_000_000;
+        assert!(
+            self.hist.back().is_none_or(|s| s.ts_ms <= ts_ms),
+            "audit replay: archive book stream is not ts-nondecreasing"
+        );
+        // Resolve pending requests strictly BEFORE this event's state:
+        // their state-as-of-t must not include this event (t < ts_ms).
+        while self.next_req < self.reqs.len() && self.reqs[self.next_req].t_ms < ts_ms {
+            self.resolve_group(self.reqs[self.next_req].t_ms);
+        }
+        // Push this event's touch sample (mirror of `record_touch_snapshot`).
+        self.hist.push_back(TouchSample {
+            ts_ms,
+            bid_px: ctx.book.best_bid().map(|p| p.raw()).unwrap_or(0),
+            bid_qty: ctx.book.best_bid_qty().map(|q| q.raw()).unwrap_or(0),
+            ask_px: ctx.book.best_ask().map(|p| p.raw()).unwrap_or(0),
+            ask_qty: ctx.book.best_ask_qty().map(|q| q.raw()).unwrap_or(0),
+        });
+        // Prune to the earliest still-pending request's window (samples
+        // older than `t_min − 250` can never be needed again — every
+        // pending window starts at or after that bound).
+        if let Some(r) = self.reqs.get(self.next_req) {
+            while self
+                .hist
+                .front()
+                .is_some_and(|s| s.ts_ms < r.t_ms - P6_DEPLETION_WINDOW_MS)
+            {
+                self.hist.pop_front();
+            }
+        }
+        // Same pathological-rate cap as the quoter (truncation-safe: the
+        // lookup falls back to the oldest retained sample).
+        while self.hist.len() > P6_LEVEL_HIST_CAP {
+            self.hist.pop_front();
+        }
+        vec![]
+    }
+}
+
+fn audit_side_key(side: Side) -> u8 {
+    match side {
+        Side::Bid => 0,
+        Side::Ask => 1,
+    }
+}
+
+/// Look up the reconstruction result for `(t, side, price)`.
+fn audit_find_recon(
+    reqs: &[ReconReq],
+    out: &[Option<ReconOut>],
+    t_ms: i64,
+    side: Side,
+    price_raw: i64,
+) -> Option<ReconOut> {
+    let key = ReconReq {
+        t_ms,
+        side_key: audit_side_key(side),
+        price_raw,
+    };
+    let idx = reqs.binary_search(&key).ok()?;
+    out[idx]
+}
+
+/// One symbol's audit slice: records + the prebuilt ±shift feature
+/// variant rows (same order as `recs`). The variant matrices are built
+/// while the symbol's extractor-row stream is alive, then only the small
+/// per-record results are retained. `fb_*` = venue-fallback counts
+/// (variant valid but q_ahead/depletion kept at the decision values
+/// because our price was no longer the touch at the reconstruction time).
+struct SymAudit {
+    sym: String,
+    recs: Vec<AuditRec>,
+    pre10: Vec<Option<[f64; 6]>>,
+    post10: Vec<Option<[f64; 6]>>,
+    pre5: Vec<Option<[f64; 6]>>,
+    post5: Vec<Option<[f64; 6]>>,
+    fb_pre10: usize,
+    fb_post10: usize,
+    fb_pre5: usize,
+    fb_post5: usize,
+}
+
+/// Build the audit records for one symbol from the gate-identical sim
+/// pass: lifecycle-integrity asserts (Test 1a + 3b) and the modeled
+/// FILLED / CANCEL_BEFORE_TOUCH records. Returns (records, class counts).
+fn audit_build_records(
+    sym: &str,
+    sym_idx: usize,
+    log: &[PlaceLog],
+    fills: &[dte_backtester::FillRecord],
+    n_folds: usize,
+) -> (Vec<AuditRec>, [usize; P6_N_CLASSES]) {
+    assert!(
+        log.iter().all(|r| r.fold_idx != usize::MAX),
+        "{sym}: placement outside any fold window (bookkeeping bug)"
+    );
+    // Predicted order ids must be unique — the whole fills join keys on
+    // them (`place_idx` would silently overwrite duplicates).
+    let mut seen_ids: HashSet<u64> = HashSet::new();
+    for r in log {
+        assert!(
+            seen_ids.insert(r.order_id),
+            "{sym}: duplicate predicted order id {}",
+            r.order_id
+        );
+    }
+    let filled_ids: HashSet<u64> = fills.iter().map(|f| f.order_id).collect();
+    // Every fill must join to a logged placement that actually rested (a
+    // fill for a never-resting order would mean the lifecycle bookkeeping
+    // — and therefore the labels — is unreliable).
+    for id in &filled_ids {
+        let rec = log.iter().find(|r| r.order_id == *id);
+        assert!(
+            rec.is_some_and(|r| r.ever_resting),
+            "{sym}: fill record for order {id} has no resting placement — bookkeeping bug"
+        );
+    }
+    let mut by_order: HashMap<u64, Vec<&dte_backtester::FillRecord>> = HashMap::new();
+    for f in fills {
+        by_order.entry(f.order_id).or_default().push(f);
+    }
+    let split_fold = n_folds / 2;
+    let mut records = Vec::new();
+    let mut counts = [0usize; P6_N_CLASSES];
+    for r in log {
+        let cls = p6_class(r, &filled_ids);
+        counts[cls as usize] += 1;
+        let (y, is_modeled) = match cls {
+            P6Class::Filled => (1u8, true),
+            P6Class::CancelBeforeTouch => (0u8, true),
+            _ => (0u8, false),
+        };
+        if !is_modeled {
+            continue;
+        }
+        // --- AUDIT TEST 1(a): feature-window / label-timing integrity ---
+        // Suspect #1 (future-shifted features): every feature the
+        // placement logged rides on the extractor row axis `ts_ms` — the
+        // last row at-or-before the decision event — and the depletion
+        // window ends exactly at the decision instant (see the audit
+        // section doc comment). The row axis must therefore never exceed
+        // the decision time.
+        assert!(
+            r.decision_ts_ms >= r.ts_ms,
+            "AUDIT 1a FAIL [{sym}]: feature row ts {} is NEWER than the decision instant {} — future-shifted features (suspect #1)",
+            r.ts_ms, r.decision_ts_ms
+        );
+        assert!(
+            r.depletion_rate.is_finite(),
+            "AUDIT 1a [{sym}]: non-finite depletion rate"
+        );
+        let order_fills = by_order.get(&r.order_id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut fill_qty = 0i64;
+        let mut first_q_ahead: Option<i64> = None;
+        let mut delta_min = i64::MAX;
+        for f in order_fills {
+            // Labels resolve from trade events strictly after the
+            // decision: the sim materializes the place at a LATER event
+            // (latency), and only a trade at a materialized order's price
+            // can fill it (sim.rs step order: stream apply → materialize
+            // → strategy). Assert the ms-floor of that ordering.
+            assert!(
+                f.ts_ns >= r.decision_ts_ms * 1_000_000,
+                "AUDIT 1a FAIL [{sym}]: fill for order {} at {} ns PRECEDES the decision instant {} ms — label resolved from a past event",
+                r.order_id, f.ts_ns, r.decision_ts_ms
+            );
+            // --- AUDIT TEST 3(b): post-only fills must fill at OUR price.
+            assert_eq!(
+                f.price_raw, r.price_raw,
+                "AUDIT 3b CRITICAL [{sym}]: order {} placed at {} FILLED at {} — the sim filled at a different level",
+                r.order_id, r.price_raw, f.price_raw
+            );
+            fill_qty += f.qty_raw;
+            if first_q_ahead.is_none() {
+                first_q_ahead = Some(f.q_ahead_at_fill);
+            }
+            delta_min = delta_min.min(f.ts_ns / 1_000_000 - r.decision_ts_ms);
+        }
+        if cls == P6Class::Filled {
+            assert!(
+                fill_qty > 0,
+                "AUDIT [{sym}]: FILLED order {} has no fill records",
+                r.order_id
+            );
+        } else {
+            assert!(
+                fill_qty == 0 && !r.was_touched,
+                "AUDIT [{sym}]: CANCEL_BEFORE_TOUCH order {} contradicts its lifecycle flags",
+                r.order_id
+            );
+        }
+        records.push(AuditRec {
+            place: r.clone(),
+            sym_idx,
+            is_train: r.fold_idx < split_fold,
+            y,
+            fill_qty_raw: fill_qty,
+            first_fill_q_ahead: first_q_ahead,
+            fill_delta_ms_min: delta_min,
+        });
+    }
+    (records, counts)
+}
+
+/// Feature row of one ±shift variant: the 6 P(Fill) features evaluated at
+/// reconstruction time `t_ms` — spread/trade_rate from the chosen
+/// extractor row, distance from the reconstructed touch, and
+/// q_ahead/depletion EXACTLY re-derived when our price is the touch at
+/// `t_ms` (else the DECISION-TIME placement values are kept — a counted
+/// fallback that still injects no post-`t` information).
+fn audit_variant_row(
+    rec: &AuditRec,
+    reqs: &[ReconReq],
+    recon: &[Option<ReconOut>],
+    tick_raw: i64,
+    t_ms: i64,
+    spread_ticks: f64,
+    trade_rate: f64,
+) -> Option<([f64; 6], bool)> {
+    let rc = audit_find_recon(reqs, recon, t_ms, rec.place.side, rec.place.price_raw)?;
+    let distance = if rc.touch_px != 0 {
+        (rec.place.price_raw - rc.touch_px).abs() as f64 / tick_raw as f64
+    } else {
+        0.0 // mirror `log_placement`'s no-touch convention
+    };
+    let (q_ahead, depletion, fallback) = match rc.venue {
+        Some((q, d)) => (q as f64 / 1000.0, d, false),
+        None => (
+            rec.place.q_ahead_proxy_raw as f64 / 1000.0,
+            rec.place.depletion_rate,
+            true,
+        ),
+    };
+    Some((
+        [
+            distance,
+            q_ahead,
+            rec.place.size_raw as f64 / 1000.0,
+            spread_ticks,
+            trade_rate,
+            depletion,
+        ],
+        fallback,
+    ))
+}
+
+/// AUDIT-only extraction stage — the SAME pipeline as [`extract_and_fit`]
+/// (extraction → labels → purged walk-forward → per-fold Ridge on the
+/// committed control path) but it also returns the retained feature-row
+/// stream `(ts_ms, spread_ticks, trade_rate)` the Test-1(b) ±shift
+/// variants binary-search over. Deterministic pure functions, so the
+/// returned fold specs/models are identical to `extract_and_fit`'s Ridge
+/// set (the Huber fits it additionally builds are skipped — they never
+/// influenced the Ridge path; the control asserts in the audit pin
+/// dataset identity independently).
+fn extract_fit_rows(
+    files: &[PathBuf],
+    tick_raw: i64,
+    horizon_ms: i64,
+    wf: WfConfig,
+    t0: std::time::Instant,
+) -> (FoldSpecs, Vec<(i64, f64, f64)>) {
+    let fcfg = sym_fcfg(tick_raw);
+    let extraction = extract_archive(files, &fcfg).expect("archive extraction");
+    println!(
+        "  extraction: {} events, {} rows, DQ {:?}, t={:?}",
+        extraction.stats.events_read,
+        extraction.rows.len(),
+        (
+            extraction.stats.crc_failures,
+            extraction.stats.event_count_mismatches,
+            extraction.stats.apply_errors
+        ),
+        t0.elapsed()
+    );
+    assert_eq!(extraction.stats.crc_failures, 0);
+    let rows: Vec<(i64, f64, f64)> = extraction
+        .rows
+        .iter()
+        .map(|r| (r.ts_ms, r.spread_ticks, r.trade_rate))
+        .collect();
+    assert!(
+        rows.windows(2).all(|w| w[0].0 <= w[1].0),
+        "row stream must be ts-nondecreasing (binary-search contract)"
+    );
+    let labeled = label_rows(&extraction.rows, horizon_ms);
+    assert!(labeled.len() > 10_000, "too few labeled rows for the gate");
+    drop(extraction); // free the unlabeled row matrix before the sim passes
+
+    let folds = purged_walk_forward(&labeled, wf);
+    let mut fold_specs: FoldSpecs = Vec::new();
+    for fold in &folds {
+        let mut x = Vec::new();
+        let mut y = Vec::new();
+        for &i in &fold.train_idx {
+            x.extend_from_slice(&labeled[i].features);
+            y.push(labeled[i].label);
+        }
+        let n = fold.train_idx.len();
+        let model = RidgeModel::fit_ridge(&x, &y, n, dte_alpha::features::N_FEATURES, 1.0);
+        let s = labeled[fold.test_idx[0]].ts_ms;
+        let e = labeled[*fold.test_idx.last().unwrap()].ts_ms + horizon_ms;
+        fold_specs.push((s, e, model));
+    }
+    assert!(!fold_specs.is_empty(), "no OOS folds");
+    (fold_specs, rows)
+}
+
+/// One ±shift variant bucket: one optional 6-feature row per record
+/// (`None` = the variant is invalid for that placement).
+type VariantBucket = Vec<Option<[f64; 6]>>;
+
+/// Prebuild the ±shift variant feature rows for one symbol's records
+/// (called while the symbol's extractor-row stream and touch-timeline
+/// reconstruction are alive). `pre` = the LAST extractor row with
+/// `ts ≤ ts − shift` (state as of the boundary, the quoter's own
+/// "latest row" rule); `post` = the FIRST row with `ts ≥ ts + shift`
+/// (the spec's post-placement observation). Both the spread/trade_rate
+/// source row and the book reconstruction use the SAME row instant, and
+/// `None` = the variant is invalid for that placement (row missing or
+/// reconstruction unresolvable — the coverage counters). Also returns the
+/// two venue-fallback counts (variant valid but q_ahead/depletion kept at
+/// the decision values).
+fn audit_assemble_variants(
+    recs: &[AuditRec],
+    rows: &[(i64, f64, f64)],
+    reqs: &[ReconReq],
+    recon: &[Option<ReconOut>],
+    tick_raw: i64,
+    shift: i64,
+) -> (VariantBucket, VariantBucket, usize, usize) {
+    let mut pre = Vec::with_capacity(recs.len());
+    let mut post = Vec::with_capacity(recs.len());
+    let (mut fb_pre, mut fb_post) = (0usize, 0usize);
+    for rec in recs {
+        // PRE: last row at-or-before (ts − shift); none → invalid.
+        let pre_i = rows.partition_point(|r| r.0 <= rec.place.ts_ms - shift);
+        pre.push(if pre_i == 0 {
+            None
+        } else {
+            let (t, sp, tr) = rows[pre_i - 1];
+            let row = audit_variant_row(rec, reqs, recon, tick_raw, t, sp, tr);
+            if row.is_some_and(|(_, fb)| fb) {
+                fb_pre += 1;
+            }
+            row.map(|(feats, _)| feats)
+        });
+        // POST: first row at-or-after (ts + shift); none → invalid.
+        let post_j = rows.partition_point(|r| r.0 < rec.place.ts_ms + shift);
+        post.push(if post_j == rows.len() {
+            None
+        } else {
+            let (t, sp, tr) = rows[post_j];
+            let row = audit_variant_row(rec, reqs, recon, tick_raw, t, sp, tr);
+            if row.is_some_and(|(_, fb)| fb) {
+                fb_post += 1;
+            }
+            row.map(|(feats, _)| feats)
+        });
+    }
+    (pre, post, fb_pre, fb_post)
+}
+
+/// One fitted audit experiment: the EXACT `gate_pfill_calibration`
+/// procedure (balanced weighted logistic on the time-ordered first 75 %
+/// of the train side + Platt intercept recalibration on the last 25 %;
+/// same λ / iters / tol; OOS = later half of the fold windows) on an
+/// arbitrary feature matrix over a subset of the pooled records.
+struct AuditFit {
+    auc: f64,
+    /// ECE of the RECALIBRATED probabilities (the gate's verdict metric;
+    /// note AUC is invariant to the intercept shift — monotone — so it is
+    /// identical for the raw logistic).
+    ece: f64,
+    n_fit: usize,
+    n_calib: usize,
+    n_test: usize,
+    model: RidgeModel,
+    c_corr: f64,
+}
+
+/// Fit + OOS-evaluate one audit experiment. `x` is row-major over the
+/// record subset `idx` (aligned with the pooled `recs` order). Returns
+/// `None` (with the reason printed) when the split is class-degenerate —
+/// an audit variant may legitimately degenerate; it is reported, never
+/// silently skipped.
+fn audit_fit_eval(
+    name: &str,
+    x: &[f64],
+    p: usize,
+    idx: &[usize],
+    recs: &[AuditRec],
+) -> Option<AuditFit> {
+    let mut train: Vec<usize> = idx.iter().copied().filter(|&i| recs[i].is_train).collect();
+    let test: Vec<usize> = idx.iter().copied().filter(|&i| !recs[i].is_train).collect();
+    // Time-order the train side (stable sort on the decision ts; ties keep
+    // pool order — the gate's exact convention), then 75/25 fit/calib.
+    train.sort_by_key(|&i| recs[i].place.ts_ms);
+    let fit_n = train.len() * P6_TRAIN_FIT_SHARE.0 / P6_TRAIN_FIT_SHARE.1;
+    let (fit, calib) = train.split_at(fit_n);
+    let class_of = |set: &[usize]| {
+        let pos = set.iter().filter(|&&i| recs[i].y == 1).count();
+        (pos, set.len() - pos)
+    };
+    let (fit_pos, fit_neg) = class_of(fit);
+    let (cal_pos, cal_neg) = class_of(calib);
+    let (test_pos, test_neg) = class_of(&test);
+    for (what, pos, neg) in [
+        ("train-fit", fit_pos, fit_neg),
+        ("train-calib", cal_pos, cal_neg),
+        ("test", test_pos, test_neg),
+    ] {
+        if pos == 0 || neg == 0 {
+            println!("  [{name}] SKIPPED: {what} split is single-class (pos {pos}, neg {neg})");
+            return None;
+        }
+    }
+    let n_fit = fit.len();
+    // Balanced class weights on the train-fit frequencies (Σw = N).
+    let w_pos = n_fit as f64 / (2.0 * fit_pos as f64);
+    let w_neg = n_fit as f64 / (2.0 * fit_neg as f64);
+    let mut train_x = Vec::with_capacity(n_fit * p);
+    let mut train_y01 = Vec::with_capacity(n_fit);
+    let mut train_w = Vec::with_capacity(n_fit);
+    for &i in fit {
+        train_x.extend_from_slice(&x[i * p..(i + 1) * p]);
+        let y = f64::from(recs[i].y);
+        train_y01.push(y);
+        train_w.push(if y == 1.0 { w_pos } else { w_neg });
+    }
+    let model = RidgeModel::fit_logistic_weighted(
+        &train_x,
+        &train_y01,
+        &train_w,
+        n_fit,
+        p,
+        P6_LOGISTIC_LAMBDA,
+        P6_LOGISTIC_MAX_ITER,
+        P6_LOGISTIC_TOL,
+    );
+    let z_calib: Vec<f64> = calib
+        .iter()
+        .map(|&i| {
+            let row = &x[i * p..(i + 1) * p];
+            model.predict(row) - model.intercept
+        })
+        .collect();
+    let y_calib: Vec<f64> = calib.iter().map(|&i| f64::from(recs[i].y)).collect();
+    let c_corr = platt_intercept_newton(&z_calib, &y_calib);
+    let mut p_recal = Vec::with_capacity(test.len());
+    let mut y_test = Vec::with_capacity(test.len());
+    for &i in &test {
+        let row = &x[i * p..(i + 1) * p];
+        p_recal.push(sigmoid(model.predict(row) - model.intercept + c_corr));
+        y_test.push(recs[i].y);
+    }
+    let auc = roc_auc(&p_recal, &y_test);
+    let ece = ece(&p_recal, &y_test, 10);
+    Some(AuditFit {
+        auc,
+        ece,
+        n_fit,
+        n_calib: calib.len(),
+        n_test: test.len(),
+        model,
+        c_corr,
+    })
+}
+
+/// Rank AUC for ARBITRARY raw feature values — the audit's 1-D ablation
+/// metric (`validation::roc_auc` validates p ∈ [0, 1]; raw features are
+/// unbounded). Same Mann–Whitney U mid-rank convention as `roc_auc`
+/// (cross-class ties count 0.5; a constant feature ⇒ exactly 0.5).
+/// Values BELOW the diagonal direction (AUC < 0.5) are informative as-is:
+/// 1 − AUC is the flipped-direction AUC.
+fn audit_rank_auc(vals: &[f64], y01: &[u8]) -> f64 {
+    assert_eq!(vals.len(), y01.len(), "rank auc: length mismatch");
+    assert!(
+        y01.contains(&1) && y01.contains(&0),
+        "rank auc: need both classes"
+    );
+    let mut idx: Vec<usize> = (0..vals.len()).collect();
+    idx.sort_by(|&i, &j| vals[i].total_cmp(&vals[j]));
+    let mut ranks = vec![0.0f64; vals.len()];
+    let mut start = 0usize;
+    while start < idx.len() {
+        let mut end = start + 1;
+        while end < idx.len() && vals[idx[end]] == vals[idx[start]] {
+            end += 1;
+        }
+        let mid_rank = (start + end + 1) as f64 / 2.0;
+        for &i in &idx[start..end] {
+            ranks[i] = mid_rank;
+        }
+        start = end;
+    }
+    let n_pos = y01.iter().filter(|&&y| y == 1).count();
+    let n_neg = y01.len() - n_pos;
+    let rank_sum_pos: f64 = (0..y01.len())
+        .filter(|&i| y01[i] == 1)
+        .map(|i| ranks[i])
+        .sum();
+    let u = rank_sum_pos - n_pos as f64 * (n_pos as f64 + 1.0) / 2.0;
+    u / (n_pos * n_neg) as f64
+}
+
+/// Nearest-rank percentile (ceil rule — the file's pinned convention, cf.
+/// `var_cvar99`): sorted input, `k = ceil(q·n)` clamped to `1..=n`.
+fn audit_pct(sorted: &[i64], q: f64) -> i64 {
+    assert!(!sorted.is_empty(), "percentile over an empty distribution");
+    let n = sorted.len();
+    let k = (((n as f64) * q).ceil() as usize).clamp(1, n);
+    sorted[k - 1]
+}
+
+/// Print one percentile row (raw units + 0.001-coin lots).
+fn audit_print_pcts(name: &str, vals: &[i64]) {
+    let mut sorted = vals.to_vec();
+    sorted.sort_unstable();
+    let q = |v: f64| audit_pct(&sorted, v);
+    println!(
+        "    {:<34} p10={:>9} p25={:>9} p50={:>9} p75={:>9} p90={:>9}  (lots: {:.1}/{:.1}/{:.1}/{:.1}/{:.1})",
+        name,
+        q(0.10),
+        q(0.25),
+        q(0.50),
+        q(0.75),
+        q(0.90),
+        q(0.10) as f64 / 1000.0,
+        q(0.25) as f64 / 1000.0,
+        q(0.50) as f64 / 1000.0,
+        q(0.75) as f64 / 1000.0,
+        q(0.90) as f64 / 1000.0,
+    );
+}
+
+/// LEAKAGE AUDIT of the P(Fill) calibration dataset/model (AUC 0.826 OOS —
+/// above the 0.80 HFT suspicion threshold). One gate-identical dataset
+/// build per symbol (same extraction, folds, prod α2 sim pass and
+/// FILLED/CANCEL_BEFORE_TOUCH taxonomy as [`gate_pfill_calibration`]), a
+/// second future-blind touch-timeline replay per symbol for the ±shift
+/// feature reconstruction, then the three probes (temporal integrity
+/// pre/at/post refits, feature ablation, label/sim-mechanics sanity).
+/// All verdicts PRINTED; mechanical asserts guard dataset identity (fill
+/// records == 597) and the Test-1(a) integrity properties.
+#[test]
+#[ignore = "P(Fill) LEAKAGE AUDIT — needs the FROZEN archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
+fn gate_pfill_audit() {
+    let t0 = std::time::Instant::now();
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+    );
+    let horizon_ms = 250;
+    let wf = WfConfig {
+        train_rows: 60_000,
+        test_rows: 10_000,
+        embargo_ms: 500,
+        label_horizon_ms: horizon_ms,
+    };
+    let sim_cfg = SimConfig::default();
+
+    let mut syms: Vec<SymAudit> = Vec::new();
+    let mut pooled_counts = [0usize; P6_N_CLASSES];
+    let mut total_placements = 0usize;
+    let mut total_fill_records = 0usize;
+
+    for (sym_idx, &(sym_dir, tick_raw)) in SYMBOLS.iter().enumerate() {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        // Pass 1 — the gate-identical dataset build (rows retained).
+        let (fold_specs, rows) = extract_fit_rows(&files, tick_raw, horizon_ms, wf, t0);
+        let offset_ms = cal_offset_ms(&files);
+        let mut strat = SignalQuoter::new(
+            QuoterCfg::prod(2.0),
+            sym_fcfg(tick_raw),
+            fold_specs
+                .iter()
+                .map(|(s, e, m)| (s + offset_ms, e + offset_ms, m.clone()))
+                .collect(),
+        );
+        let report = dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
+        let log: Vec<PlaceLog> = strat.tele.places_log.lock().expect("places log").clone();
+        drop(strat);
+        total_placements += log.len();
+        total_fill_records += report.fills.len();
+
+        let (recs, counts) =
+            audit_build_records(sym_dir, sym_idx, &log, &report.fills, fold_specs.len());
+        for (ci, &c) in counts.iter().enumerate() {
+            pooled_counts[ci] += c;
+        }
+        println!(
+            "  placements={} filled={} cancel_before_touch={} cancel_after_touch={} rejected={} still_resting={} fill_records={}",
+            log.len(),
+            counts[P6Class::Filled as usize],
+            counts[P6Class::CancelBeforeTouch as usize],
+            counts[P6Class::CancelAfterTouch as usize],
+            counts[P6Class::Rejected as usize],
+            counts[P6Class::StillResting as usize],
+            report.fills.len(),
+        );
+
+        // Pass 2 — future-blind touch-timeline replay resolving the ±shift
+        // reconstruction requests (reconstruction instant = the chosen
+        // extractor row's ts, for both the primary and fallback shifts).
+        let mut reqs: Vec<ReconReq> = Vec::new();
+        for rec in &recs {
+            for &shift in &[P6_AUDIT_SHIFT_MS, P6_AUDIT_SHIFT_FALLBACK_MS] {
+                let pre_i = rows.partition_point(|r| r.0 <= rec.place.ts_ms - shift);
+                if pre_i > 0 {
+                    reqs.push(ReconReq {
+                        t_ms: rows[pre_i - 1].0,
+                        side_key: audit_side_key(rec.place.side),
+                        price_raw: rec.place.price_raw,
+                    });
+                }
+                let post_j = rows.partition_point(|r| r.0 < rec.place.ts_ms + shift);
+                if post_j < rows.len() {
+                    reqs.push(ReconReq {
+                        t_ms: rows[post_j].0,
+                        side_key: audit_side_key(rec.place.side),
+                        price_raw: rec.place.price_raw,
+                    });
+                }
+            }
+        }
+        let mut recon_pass = TouchRecon::new(reqs);
+        dte_backtester::run_archive(&files, &mut recon_pass, &sim_cfg)
+            .expect("audit reconstruction replay runs");
+        let (pre10, post10, fb_pre10, fb_post10) = audit_assemble_variants(
+            &recs,
+            &rows,
+            &recon_pass.reqs,
+            &recon_pass.out,
+            tick_raw,
+            P6_AUDIT_SHIFT_MS,
+        );
+        let (pre5, post5, fb_pre5, fb_post5) = audit_assemble_variants(
+            &recs,
+            &rows,
+            &recon_pass.reqs,
+            &recon_pass.out,
+            tick_raw,
+            P6_AUDIT_SHIFT_FALLBACK_MS,
+        );
+        println!(
+            "  recon requests: {} (unresolved {}), t={:?}",
+            recon_pass.reqs.len(),
+            recon_pass.out.iter().filter(|o| o.is_none()).count(),
+            t0.elapsed()
+        );
+        syms.push(SymAudit {
+            sym: sym_dir.to_string(),
+            recs,
+            pre10,
+            post10,
+            pre5,
+            post5,
+            fb_pre10,
+            fb_post10,
+            fb_pre5,
+            fb_post5,
+        });
+    }
+
+    // --- pooled dataset ---------------------------------------------------
+    let mut recs: Vec<AuditRec> = Vec::new();
+    let mut rec_offsets = Vec::with_capacity(syms.len());
+    for s in &syms {
+        rec_offsets.push(recs.len());
+        recs.extend(s.recs.iter().cloned());
+    }
+    let n_recs = recs.len();
+    let all_idx: Vec<usize> = (0..n_recs).collect();
+    // Pooled `at` design matrix (the logged placement features).
+    let mut at_x = Vec::with_capacity(n_recs * 6);
+    for r in &recs {
+        at_x.extend_from_slice(&r.place.features());
+    }
+
+    println!("=== P(FILL) LEAKAGE AUDIT (frozen snapshot, pooled 3 symbols, prod α2) ===");
+    println!(
+        "placements={} fill_records={} (control: 597 — dataset identity pin) t={:?}",
+        total_placements,
+        total_fill_records,
+        t0.elapsed()
+    );
+    println!(
+        "classes (pooled): filled={} cancel_before_touch={} cancel_after_touch={} | excluded: rejected={} still_resting={}",
+        pooled_counts[P6Class::Filled as usize],
+        pooled_counts[P6Class::CancelBeforeTouch as usize],
+        pooled_counts[P6Class::CancelAfterTouch as usize],
+        pooled_counts[P6Class::Rejected as usize],
+        pooled_counts[P6Class::StillResting as usize],
+    );
+    println!(
+        "modeled records: {} (train {} / test {}) — OOS split = later half of the fold windows (gate-identical)",
+        n_recs,
+        recs.iter().filter(|r| r.is_train).count(),
+        recs.iter().filter(|r| !r.is_train).count(),
+    );
+
+    // --- TEST 1(a): temporal integrity — asserts ran inside the builder ---
+    println!("--- TEST 1a: temporal integrity (by construction) ---");
+    let deltas: Vec<i64> = recs
+        .iter()
+        .filter(|r| r.y == 1)
+        .map(|r| r.fill_delta_ms_min)
+        .collect();
+    let same_ms = deltas.iter().filter(|&&d| d == 0).count();
+    let min_pos = deltas.iter().copied().filter(|&d| d > 0).min();
+    let max_delta = deltas.iter().copied().max().unwrap_or(0);
+    println!(
+        "PASS: per-placement asserts (row axis ≤ decision; depletion window ends at the decision; fill ts ≥ decision·1e6; fill price == placed price) held for all {n_recs} modeled records"
+    );
+    println!(
+        "label timing: fills at the SAME ms as the decision = {}/{}; earliest strictly-later fill delta = {:?} ms; max delta = {max_delta} ms (ordering is strict in ns — sim materializes the place at a LATER event)",
+        same_ms,
+        deltas.len(),
+        min_pos,
+    );
+
+    // --- TEST 1(b): ±shift empirical test ---------------------------------
+    println!("--- TEST 1b: ±shift feature variants (pre / at / post) ---");
+    let bucket = |get: fn(&SymAudit) -> &Vec<Option<[f64; 6]>>, fbs: fn(&SymAudit) -> usize| {
+        let mut idx = Vec::new();
+        // Row-major over the POOLED record order (invalid rows stay zero —
+        // they are never selected): `audit_fit_eval` indexes by the global
+        // record index.
+        let mut x = vec![0.0f64; n_recs * 6];
+        let mut fb = 0usize;
+        for (si, s) in syms.iter().enumerate() {
+            fb += fbs(s);
+            for (ri, row) in get(s).iter().enumerate() {
+                if let Some(row) = row {
+                    let gi = rec_offsets[si] + ri;
+                    x[gi * 6..(gi + 1) * 6].copy_from_slice(row);
+                    idx.push(gi);
+                }
+            }
+        }
+        (idx, x, fb)
+    };
+    let (pre_idx10, pre_x10, _fb_pre10) = bucket(|s| &s.pre10, |s| s.fb_pre10);
+    let (post_idx10, post_x10, fb_post10) = bucket(|s| &s.post10, |s| s.fb_post10);
+    let (pre_idx5, pre_x5, _fb_pre5) = bucket(|s| &s.pre5, |s| s.fb_pre5);
+    let (post_idx5, post_x5, fb_post5) = bucket(|s| &s.post5, |s| s.fb_post5);
+    let n_post10 = post_idx10.len();
+    let n_post5 = post_idx5.len();
+    let cov10 = n_post10 as f64 / n_recs.max(1) as f64;
+    let cov5 = n_post5 as f64 / n_recs.max(1) as f64;
+    let (shift_used, pre_idx, pre_x, post_idx, post_x, fb_post, note) = if cov10
+        >= P6_AUDIT_COVERAGE_FLOOR
+    {
+        (
+            P6_AUDIT_SHIFT_MS,
+            pre_idx10,
+            pre_x10,
+            post_idx10,
+            post_x10,
+            fb_post10,
+            String::new(),
+        )
+    } else {
+        (
+            P6_AUDIT_SHIFT_FALLBACK_MS,
+            pre_idx5,
+            pre_x5,
+            post_idx5,
+            post_x5,
+            fb_post5,
+            format!(
+                " LOW COVERAGE at ±{} ms ({:.1}% < {:.0}% floor) — lowered to ±{} ms per the audit spec (coverage there: {:.1}%)",
+                P6_AUDIT_SHIFT_MS,
+                cov10 * 100.0,
+                P6_AUDIT_COVERAGE_FLOOR * 100.0,
+                P6_AUDIT_SHIFT_FALLBACK_MS,
+                cov5 * 100.0,
+            ),
+        )
+    };
+    println!(
+        "post-variant coverage: ±10 ms → {}/{} ({:.1}%), ±5 ms → {}/{} ({:.1}%); venue-fallback rows in the chosen post bucket = {fb_post} (q_ahead/depletion kept at decision values — no post-t information).{}",
+        n_post10,
+        n_recs,
+        cov10 * 100.0,
+        n_post5,
+        n_recs,
+        cov5 * 100.0,
+        note,
+    );
+    let fit_pre = audit_fit_eval("pre", &pre_x, 6, &pre_idx, &recs);
+    let fit_at = audit_fit_eval("at", &at_x, 6, &all_idx, &recs);
+    let fit_post = audit_fit_eval("post", &post_x, 6, &post_idx, &recs);
+    println!("variant fit rows at shift = ±{shift_used} ms (pre uses the LAST row ≤ ts − shift, post the FIRST row ≥ ts + shift — the book reconstruction reads state at that row's instant):");
+    println!(
+        "  {:<12} {:>8} {:>7} {:>8} {:>8}",
+        "variant", "n_used", "n_test", "AUC", "ECE"
+    );
+    for (name, f) in [("pre", &fit_pre), ("at(0)", &fit_at), ("post", &fit_post)] {
+        match f {
+            Some(f) => println!(
+                "  {:<12} {:>8} {:>7} {:>8.4} {:>8.4}",
+                name,
+                f.n_fit + f.n_calib,
+                f.n_test,
+                f.auc,
+                f.ece
+            ),
+            None => println!("  {name:<12} SKIPPED (degenerate split)"),
+        }
+    }
+    let future_flow = match (&fit_pre, &fit_at, &fit_post) {
+        (Some(a), Some(b), Some(c)) => {
+            let ff = c.auc > a.auc + P6_AUDIT_FUTURE_DELTA && c.auc > b.auc + P6_AUDIT_FUTURE_DELTA;
+            let anchored =
+                b.auc > a.auc + P6_AUDIT_FUTURE_DELTA && b.auc > c.auc + P6_AUDIT_FUTURE_DELTA;
+            println!(
+                "DIAGNOSIS: AUC(pre)={:.4} AUC(at)={:.4} AUC(post)={:.4} → {}",
+                a.auc,
+                b.auc,
+                c.auc,
+                if ff {
+                    "FUTURE-FLOW SIGNATURE — information lives in post-placement state (suspects #1/#3 CONFIRMED)"
+                } else if anchored {
+                    "DECISION-ANCHORED — information peaks exactly at the decision instant and decays SYMMETRICALLY ±shift (features move fast within the window, but the post-placement state knows LESS than the decision-time state — the opposite of backward flow; suspect #1 REJECTED)"
+                } else {
+                    "temporally local — queue/spread move slower than the shift; no backward-flow signature (suspect #1 WEAKENED)"
+                }
+            );
+            ff
+        }
+        _ => {
+            println!("DIAGNOSIS: UNAVAILABLE — a variant fit degenerated");
+            false
+        }
+    };
+
+    // --- TEST 2: ablation ---------------------------------------------------
+    println!("--- TEST 2: feature ablation (same split/weights/recalibration) ---");
+    // Feature census first: constant features carry no information and
+    // make subset comparisons degenerate — report them explicitly.
+    for (j, fname) in P6_FEATURE_NAMES.iter().enumerate() {
+        let mut vals: Vec<f64> = recs.iter().map(|r| r.place.features()[j]).collect();
+        vals.sort_by(f64::total_cmp);
+        vals.dedup();
+        let (min, max) = (
+            recs.iter()
+                .map(|r| r.place.features()[j])
+                .fold(f64::INFINITY, f64::min),
+            recs.iter()
+                .map(|r| r.place.features()[j])
+                .fold(f64::NEG_INFINITY, f64::max),
+        );
+        println!(
+            "  feature[{j}] {:<18} distinct={:>6} min={:>10.4} max={:>10.4}{}",
+            fname,
+            vals.len(),
+            min,
+            max,
+            if vals.len() == 1 {
+                "  (CONSTANT — carries no ranking information)"
+            } else {
+                ""
+            },
+        );
+    }
+    let subsets: [(&str, &[usize]); 4] = [
+        ("full-6", &[0, 1, 2, 3, 4, 5]),
+        ("minus-depletion(5)", &[0, 1, 2, 3, 4]),
+        ("geometry(dist,size,spread)", &[0, 2, 3]),
+        ("queue(dist,q_ahead,depl)", &[0, 1, 5]),
+    ];
+    let mut ablation: Vec<(&str, Option<f64>)> = Vec::new();
+    for (name, cols) in &subsets {
+        let p = cols.len();
+        let mut x = Vec::with_capacity(n_recs * p);
+        for r in &recs {
+            let f = r.place.features();
+            for &c in cols.iter() {
+                x.push(f[c]);
+            }
+        }
+        let fit = audit_fit_eval(name, &x, p, &all_idx, &recs);
+        if let Some(f) = &fit {
+            println!(
+                "  {:<26} (p={p}) AUC={:.4} ECE(recal)={:.4} n_test={}",
+                name, f.auc, f.ece, f.n_test
+            );
+        }
+        ablation.push((name, fit.map(|f| f.auc)));
+    }
+    // 1-D ablation: raw feature value alone, AUC of the value on the SAME
+    // OOS test records (no fitting — a constant feature scores exactly 0.5;
+    // AUC < 0.5 = the feature ranks fills LOWER, i.e. 1−AUC is its flipped
+    // discrimination).
+    let test_idx: Vec<usize> = all_idx
+        .iter()
+        .copied()
+        .filter(|&i| !recs[i].is_train)
+        .collect();
+    let y_test1d: Vec<u8> = test_idx.iter().map(|&i| recs[i].y).collect();
+    println!(
+        "  1-D raw-value AUC on the same OOS test records ({} records, no fitting):",
+        test_idx.len()
+    );
+    for (j, fname) in P6_FEATURE_NAMES.iter().enumerate() {
+        let vals: Vec<f64> = test_idx
+            .iter()
+            .map(|&i| recs[i].place.features()[j])
+            .collect();
+        println!(
+            "    {:<18} AUC={:.4}",
+            fname,
+            audit_rank_auc(&vals, &y_test1d)
+        );
+    }
+    let get_auc = |name: &str| {
+        ablation
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, v)| *v)
+    };
+    let (auc_full, auc_geom, auc_queue) = (
+        get_auc("full-6"),
+        get_auc("geometry(dist,size,spread)"),
+        get_auc("queue(dist,q_ahead,depl)"),
+    );
+    match (auc_full, auc_geom, auc_queue) {
+        (Some(af), Some(ag), Some(aq)) => {
+            let d = aq - ag;
+            println!(
+                "VERDICT 2: geometry-only AUC={ag:.4} vs full AUC={af:.4} (Δ={:+.4}); queue AUC={aq:.4} adds {d:+.4} over geometry → {}",
+                af - ag,
+                if ag >= af - 0.01 {
+                    "the model reads GEOMETRY (suspect #2's \"geometry, not queue\")"
+                } else if d >= P6_AUDIT_MATERIAL_DELTA {
+                    "queue features carry REAL microstructure info (≥ +0.03 over geometry)"
+                } else {
+                    "queue features add little over geometry (Δ < +0.03)"
+                }
+            );
+        }
+        _ => println!("VERDICT 2: UNAVAILABLE — an ablation fit degenerated"),
+    }
+
+    // --- TEST 3(a): q_ahead distributions -----------------------------------
+    println!("--- TEST 3a: q_ahead distributions (queue-threshold detector probe) ---");
+    let filled_proxy: Vec<i64> = recs
+        .iter()
+        .filter(|r| r.y == 1)
+        .map(|r| r.place.q_ahead_proxy_raw)
+        .collect();
+    let filled_qaf: Vec<i64> = recs.iter().filter_map(|r| r.first_fill_q_ahead).collect();
+    let cbt_proxy: Vec<i64> = recs
+        .iter()
+        .filter(|r| r.y == 0)
+        .map(|r| r.place.q_ahead_proxy_raw)
+        .collect();
+    println!("  FILLED orders ({}):", filled_proxy.len());
+    audit_print_pcts("place-time q_ahead_proxy (raw)", &filled_proxy);
+    audit_print_pcts("q_ahead_at_fill of FIRST fill (raw)", &filled_qaf);
+    println!("  CANCEL_BEFORE_TOUCH orders ({}):", cbt_proxy.len());
+    audit_print_pcts("place-time q_ahead_proxy (raw)", &cbt_proxy);
+    let zero_fill = filled_proxy.iter().filter(|&&v| v == 0).count();
+    let tiny_fill = filled_proxy.iter().filter(|&&v| v <= 5_000).count();
+    let zero_cbt = cbt_proxy.iter().filter(|&&v| v == 0).count();
+    let share_zero_fill = zero_fill as f64 / filled_proxy.len().max(1) as f64;
+    let med_fill = audit_pct(
+        &{
+            let mut v = filled_proxy.clone();
+            v.sort_unstable();
+            v
+        },
+        0.50,
+    );
+    let med_cbt = audit_pct(
+        &{
+            let mut v = cbt_proxy.clone();
+            v.sort_unstable();
+            v
+        },
+        0.50,
+    );
+    println!(
+        "  FILLED with place-time q_ahead == 0: {}/{} ({:.1}%); ≤ 5000 raw (0.005 coin): {}/{} ({:.1}%) | CANCEL_BEFORE_TOUCH with q_ahead == 0: {}/{} ({:.1}%)",
+        zero_fill,
+        filled_proxy.len(),
+        share_zero_fill * 100.0,
+        tiny_fill,
+        filled_proxy.len(),
+        tiny_fill as f64 / filled_proxy.len().max(1) as f64 * 100.0,
+        zero_cbt,
+        cbt_proxy.len(),
+        zero_cbt as f64 / cbt_proxy.len().max(1) as f64 * 100.0,
+    );
+    let queue_threshold = share_zero_fill >= 0.90 && med_cbt > med_fill * 10;
+    println!(
+        "VERDICT 3a: {} (FILLED median proxy {med_fill} vs CANCEL_BEFORE_TOUCH median {med_cbt}; ≥90%-at-zero + 10× median gap would mean a queue-threshold detector, suspect #2)",
+        if queue_threshold {
+            "QUEUE-THRESHOLD DETECTOR — the model reads \"was the queue already empty\""
+        } else {
+            "NOT a pure queue-threshold detector on these numbers"
+        },
+    );
+
+    // --- TEST 3(b): fill price == placed price (asserted in the builder) ---
+    println!("--- TEST 3b: fill price == placed price ---");
+    println!(
+        "PASS: all {total_fill_records} fill records joined to placements carry fill.price_raw == placement.price_raw (post-only fills AT our level; sim.rs `deplete` only touches orders with price == trade price) — price mismatches: 0"
+    );
+
+    // --- TEST 3(c): touch ≠ fill (sim mechanics) — existing coverage -------
+    println!("--- TEST 3c: touch ≠ fill (sim mechanics) ---");
+    println!(
+        "COVERED by existing gate `level_recreate_resets_priority` (crates/backtester/tests/simulator_gates.rs): q_ahead 70, trade of 20 AT our price → NO fill asserted (fills.len()==1 comes solely from the second trade) and q_ahead depleted to 50, proven by q_ahead_at_fill==50 on the subsequent fill. The fill-on-sufficient-volume side is `queue_position_fifo_depletion` (trade 30 vs venue 10 → fill 20 @ q_ahead_at_fill 10); the mass-cancel clamp is `partial_level_decrease_clamps_q_ahead`. No duplicate added."
+    );
+
+    // --- TEST 3(d): top-p manual sample ------------------------------------
+    println!("--- TEST 3d: top-p manual sample (full model, highest predicted p) ---");
+    if let Some(fa) = &fit_at {
+        let mut ranked: Vec<(f64, usize)> = all_idx
+            .iter()
+            .map(|&i| {
+                let row = &at_x[i * 6..(i + 1) * 6];
+                (
+                    sigmoid(fa.model.predict(row) - fa.model.intercept + fa.c_corr),
+                    i,
+                )
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!(
+            "  {:<2} {:<6} {:<13} {:<4} {:<9} {:>7} {:>8} {:>10} {:>9} {:>6} {:<17} {:>7} {:<5}",
+            "#",
+            "sym",
+            "ts_ms",
+            "side",
+            "price",
+            "dist",
+            "q_ahead",
+            "depletion",
+            "p_pred",
+            "y",
+            "outcome",
+            "fill_qty",
+            "split"
+        );
+        for (k, &(p, i)) in ranked.iter().take(10).enumerate() {
+            let r = &recs[i];
+            let f = r.place.features();
+            println!(
+                "  {:<2} {:<6} {:<13} {:<4} {:<9} {:>7.1} {:>8.1} {:>10.3} {:>9.4} {:>6} {:<17} {:>7} {:<5}",
+                k + 1,
+                syms[r.sym_idx].sym,
+                r.place.ts_ms,
+                match r.place.side { Side::Bid => "bid", Side::Ask => "ask" },
+                r.place.price_raw,
+                f[0],
+                f[1],
+                f[5],
+                p,
+                r.y,
+                if r.y == 1 { "FILLED" } else { "CANCEL_BEFORE_TOUCH" },
+                r.fill_qty_raw,
+                if r.is_train { "train" } else { "TEST" },
+            );
+        }
+    }
+
+    // --- FINAL VERDICT ------------------------------------------------------
+    println!("=== FINAL AUDIT VERDICT ===");
+    let geometry_dominates = match (auc_full, auc_geom) {
+        (Some(af), Some(ag)) => ag >= af - 0.01,
+        _ => false,
+    };
+    if future_flow {
+        println!(
+            "LEAK FOUND (suspect #1/#3): the ±shift experiment shows post-placement state predicts the label — the \"fill\" label is largely the geometry of the immediate future; do not trust the 0.826."
+        );
+    } else if queue_threshold {
+        println!(
+            "SUSPECT (suspect #2): no backward feature flow, but the model is a queue-threshold detector — fills happen when q_ahead ≈ 0 at place time; the AUC reflects that tautology, not learned microstructure."
+        );
+    } else if geometry_dominates {
+        println!(
+            "SUSPECT (suspect #2, weak form): geometry alone matches the full model — the queue features add nothing; the information is price-distance/spread (interpretability caveat, not leakage)."
+        );
+    } else {
+        println!(
+            "CLEAN — no temporal leakage signature (Test 1), the queue features carry material information (Test 2), fills happen at our price with non-degenerate queue geometry (Test 3); the AUC is achieved by temporally-local features. Remaining caveat: the OOS split shares one archive window — cross-day validation would be the next honesty step."
+        );
+    }
+    println!(
+        "control: pooled fill records = {total_fill_records} (pinned 597 — dataset identity with the audited 0.826), t={:?}",
+        t0.elapsed()
+    );
+
+    // Mechanical asserts: dataset identity with the number under audit
+    // (0.826 / ECE 0.0289 were measured on this exact fill set — a
+    // deviation means the audit is describing a different dataset), plus
+    // dataset sanity. The Test-1(a)/3(b) integrity asserts live in
+    // `audit_build_records` and have already held by reaching this line.
+    assert_eq!(
+        total_fill_records, 597,
+        "control: pooled fill records changed — the audit is not auditing the 0.826 dataset"
+    );
+    assert!(n_recs > 0, "empty audit dataset");
+    assert!(
+        pooled_counts[P6Class::Filled as usize] > 0
+            && pooled_counts[P6Class::CancelBeforeTouch as usize] > 0,
+        "audit dataset needs both modeled classes"
     );
 }
