@@ -1,16 +1,25 @@
-//! `dte-alpha` — feature/ML stack (PR 5, `docs/truth_engine_design.md` §2).
+//! `dte-alpha` — feature/ML stack (PR 5, `docs/truth_engine_design.md` §2;
+//! **rework workstream 1**: queue/toxicity feature set v2, Huber base,
+//! cross-day OOS).
 //!
 //! Contents:
 //! * [`features`] — streaming [`features::FeatureExtractor`] fed by wire
-//!   events (maintains its own `dte-core::OrderBook`): Cont–Kukanov–Stoikov
-//!   OFI with exponential decay, L1/L3 imbalance, trade rate, spread in
-//!   ticks, plus closed-form label construction
+//!   events (maintains its own `dte-core::OrderBook`): the **v2 (rework)
+//!   slot contract** ([`features::FEATURE_NAMES`], fixed `[f64; 8]` for
+//!   WS2/WS3) — raw volume-decayed Cont–Kukanov–Stoikov OFI ×4 (standard
+//!   CKS sign: buy pressure positive), CVD with volume-milestone decay,
+//!   raw best-quote imbalance, trade rate, spread in ticks — plus the
+//!   market-toxicity mark-out accessor
+//!   ([`features::FeatureExtractor::toxicity_markout`], a public-tape
+//!   proxy, NOT own-fill) and closed-form label construction
 //!   ([`features::label_rows`]) with purge semantics;
-//! * [`lin`] — dense linear algebra on `Vec<f64>`: closed-form Ridge
-//!   (standardized columns, Gaussian elimination with partial pivoting),
-//!   ElasticNet coordinate descent, Huber IRLS robust regression
-//!   ([`lin::RidgeModel::fit_huber`], δ carried in
-//!   [`lin::ModelKind::Huber`]), L2 logistic regression
+//! * [`lin`] — dense linear algebra on `Vec<f64>`: **Huber IRLS robust
+//!   regression — the rework base model** ([`lin::RidgeModel::fit_huber`]
+//!   and the pinned-default convenience [`lin::RidgeModel::fit_huber_default`],
+//!   δ carried in [`lin::ModelKind::Huber`]), closed-form Ridge (LEGACY
+//!   baseline kept for comparison — the directional gate it served did
+//!   not survive the honest simulator), ElasticNet coordinate descent,
+//!   L2 logistic regression
 //!   ([`lin::RidgeModel::fit_logistic`] plus the sample-weighted variant
 //!   [`lin::RidgeModel::fit_logistic_weighted`] for balanced class
 //!   weighting — `predict` stays the log-odds
@@ -19,9 +28,13 @@
 //!   serializer/deserializer for [`lin::RidgeModel`] (no external deps —
 //!   train-serve skew impossible: predict re-uses the *stored*
 //!   standardization);
-//! * [`validation`] — Purged Walk-Forward fold construction, Deflated
-//!   Sharpe Ratio (Bailey–López de Prado), PBO via CSCV, circular block
-//!   bootstrap p-value, Pearson information coefficient;
+//! * [`validation`] — Purged Walk-Forward fold construction
+//!   ([`validation::purged_walk_forward`]) and the rework's
+//!   **cross-day OOS** scheme ([`validation::cross_day_walk_forward`] —
+//!   test windows grouped by UTC day, training on all prior days, same
+//!   purge/embargo rule), Deflated Sharpe Ratio (Bailey–López de Prado),
+//!   PBO via CSCV, circular block bootstrap p-value, Pearson information
+//!   coefficient;
 //! * [`extract_archive`] — recfmt archive walking (CRC gate, exact event
 //!   counts) producing feature rows; `from_synthetic` for tests/benches.
 //!
@@ -38,8 +51,9 @@
 //! for float ordering. The same inputs produce bit-identical outputs on
 //! every platform.
 //!
-//! The project gate lives downstream of this crate: *Ridge Sharpe OOS > 0
-//! after fees* (`docs/truth_engine_design.md` §2.4). Everything here is the
+//! The rework gate lives downstream of this crate: the queue/toxicity
+//! signal fitted with the Huber base must survive the honest simulator
+//! OOS (`cross_day_walk_forward` folds). Everything here is the
 //! measurement machinery for that gate.
 
 #![warn(missing_docs)]
@@ -57,10 +71,10 @@ pub use features::{
     label_rows, FeatureConfig, FeatureExtractor, FeatureRow, LabeledRow, FEATURE_NAMES, N_FEATURES,
 };
 pub use lin::{
-    elastic_net, ridge_solve, sigmoid, ModelError, ModelKind, RidgeModel, HUBER_DELTA_FLOOR,
-    MAX_MODEL_FEATURES,
+    elastic_net, ridge_solve, sigmoid, ModelError, ModelKind, RidgeModel, HUBER_DEFAULT_SWEEPS,
+    HUBER_DEFAULT_TOL, HUBER_DELTA_FLOOR, MAX_MODEL_FEATURES,
 };
 pub use validation::{
-    block_bootstrap_pvalue, dsr, dsr_with_moments, logit_sr, norm_cdf, norm_ppf, pbo_cscv,
-    pbo_cscv_diag, pearson_ic, purged_walk_forward, PboDiag, WfConfig, WfFold,
+    block_bootstrap_pvalue, cross_day_walk_forward, dsr, dsr_with_moments, logit_sr, norm_cdf,
+    norm_ppf, pbo_cscv, pbo_cscv_diag, pearson_ic, purged_walk_forward, PboDiag, WfConfig, WfFold,
 };

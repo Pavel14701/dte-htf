@@ -2,6 +2,10 @@
 //!
 //! * [`purged_walk_forward`] — sliding train/test folds with the pinned
 //!   purge rule; no shuffling anywhere.
+//! * [`cross_day_walk_forward`] — cross-day OOS folds (rework scheme):
+//!   test windows grouped by UTC calendar day, training on ALL rows
+//!   strictly before the test day (same purge/embargo rule); no sliding
+//!   window across day boundaries.
 //! * [`dsr`] / [`dsr_with_moments`] — Deflated Sharpe Ratio
 //!   (Bailey & López de Prado 2014, "The Deflated Sharpe Ratio", Journal
 //!   of Portfolio Management) with the eN-try SR-benchmark correction.
@@ -91,6 +95,93 @@ pub fn purged_walk_forward(rows: &[crate::features::LabeledRow], cfg: WfConfig) 
             });
         }
         start += cfg.test_rows;
+    }
+    folds
+}
+
+/// Build **cross-day walk-forward** folds over labeled rows (rework OOS
+/// scheme): the test windows are grouped by the UTC calendar day of the
+/// row timestamp, and each fold for day `D` trains on ALL rows strictly
+/// before day-`D` start (no sliding window across the day boundary —
+/// nothing after day-`D` start can ever train a model tested on day `D`).
+/// For a 3-day archive: train d1 → test d2, train d1+d2 → test d3.
+///
+/// * Days are identified by `ts_ms.div_euclid(86_400_000)` (UTC epoch day
+///   of `ts_ms`); a "day" exists only where rows exist. Folds come in
+///   ascending day order; test indices are the day's rows in row order.
+/// * **Purge/embargo (same rule as [`purged_walk_forward`]):** a training
+///   row `i` is excluded iff
+///   `day_D_start_ts − rows[i].ts_ms < embargo_ms + label_horizon_ms`
+///   (strict `<` — a row exactly `embargo + horizon` before the day start
+///   IS kept). The rule genuinely bites at day boundaries: a late
+///   previous-day row (23:59:59.999) can sit inside the purge window of
+///   the next day's start and is dropped.
+/// * `train_rows` caps the purged training set to the most recent
+///   `train_rows` rows before the day start; **0 = unlimited** (the
+///   cross-day default — all rows strictly before day start, per the
+///   rework plan).
+/// * `test_rows` caps the day's test set to its FIRST `test_rows` rows;
+///   **0 = the whole day** (the cross-day default). It is a cap, not a
+///   minimum: a day with fewer rows tests on the whole day.
+/// * Folds with an EMPTY purged training set are skipped (nothing to
+///   fit) — same rule as [`purged_walk_forward`]; the archive's first day
+///   is skipped by this rule automatically.
+///
+/// Deterministic: pure function of the (sorted, non-decreasing `ts_ms`)
+/// input; folds are never shuffled. Debug-asserts the sortedness
+/// contract shared with [`label_rows`](crate::features::label_rows).
+#[must_use]
+pub fn cross_day_walk_forward(
+    labeled: &[crate::features::LabeledRow],
+    train_rows: usize,
+    test_rows: usize,
+    embargo_ms: i64,
+    label_horizon_ms: i64,
+) -> Vec<WfFold> {
+    let mut folds = Vec::new();
+    if labeled.is_empty() {
+        return folds;
+    }
+    const DAY_MS: i64 = 86_400_000;
+    let purge = embargo_ms.max(0) + label_horizon_ms.max(0);
+    let mut start = 0usize;
+    while start < labeled.len() {
+        debug_assert!(
+            start == 0 || labeled[start - 1].ts_ms <= labeled[start].ts_ms,
+            "rows must be sorted by ts_ms non-decreasing"
+        );
+        let day = labeled[start].ts_ms.div_euclid(DAY_MS);
+        let day_start_ts = day * DAY_MS;
+        let mut end = start;
+        while end < labeled.len() && labeled[end].ts_ms.div_euclid(DAY_MS) == day {
+            end += 1;
+        }
+        // Test set: the day's rows (capped to the first `test_rows` when
+        // requested). Never empty — the day block is non-empty by
+        // construction and `test_rows` is a cap, not a minimum.
+        let test_end = if test_rows == 0 {
+            end
+        } else {
+            (start + test_rows).min(end)
+        };
+        // Train candidates: ALL rows strictly before day-D start. Rows in
+        // `[0, start)` belong to earlier days (sorted input), so their ts
+        // is `< day_start_ts` by construction — no later-day row can leak
+        // into an earlier fold.
+        let mut train_idx: Vec<usize> = (0..start)
+            .filter(|&i| day_start_ts.saturating_sub(labeled[i].ts_ms) >= purge)
+            .collect();
+        if train_rows > 0 && train_idx.len() > train_rows {
+            let keep_from = train_idx.len() - train_rows;
+            train_idx = train_idx[keep_from..].to_vec();
+        }
+        if !train_idx.is_empty() {
+            folds.push(WfFold {
+                train_idx,
+                test_idx: (start..test_end).collect(),
+            });
+        }
+        start = end;
     }
     folds
 }

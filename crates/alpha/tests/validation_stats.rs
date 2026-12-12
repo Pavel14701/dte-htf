@@ -1,9 +1,12 @@
 //! Known-answer tests for the validation statistics (gates 6, 7, 8 of
 //! the PR 5 test plan): DSR normal CDF + monotonicity, PBO synthetic
-//! extremes, bootstrap extremes.
+//! extremes, bootstrap extremes; plus the rework's cross-day walk-forward
+//! fold construction (day-boundary folds, purge at day boundaries, no
+//! cross-day leakage).
 
 use dte_alpha::{
-    block_bootstrap_pvalue, dsr, logit_sr, norm_cdf, norm_ppf, pbo_cscv, pbo_cscv_diag, pearson_ic,
+    block_bootstrap_pvalue, cross_day_walk_forward, dsr, logit_sr, norm_cdf, norm_ppf, pbo_cscv,
+    pbo_cscv_diag, pearson_ic, LabeledRow,
 };
 
 /// Deterministic standard-ish noise: uniform [−1, 1] from xorshift64*.
@@ -214,4 +217,215 @@ fn pearson_ic_known_values() {
     let constant = vec![2.0; 100];
     assert_eq!(pearson_ic(&x, &constant), None, "zero variance → None");
     assert_eq!(pearson_ic(&[1.0], &[1.0]), None, "n < 2 → None");
+}
+
+// ---------------------------------------------------------------------------
+// Cross-day walk-forward (rework OOS scheme): test windows grouped by UTC
+// calendar day, training on ALL rows strictly before the test day, same
+// purge/embargo rule as purged_walk_forward.
+// ---------------------------------------------------------------------------
+
+/// One UTC day in ms (the fold-day unit of `cross_day_walk_forward`).
+const DAY_MS: i64 = 86_400_000;
+
+/// Synthetic labeled row at `ts` (mid constant — fold indices are what is
+/// asserted, never labels).
+fn lrow(ts: i64) -> LabeledRow {
+    LabeledRow {
+        ts_ms: ts,
+        mid: 100.0,
+        features: [0.0; 8],
+        label: 0.0,
+    }
+}
+
+/// 3 synthetic days × 10 rows/day at 1 s spacing, day boundaries exactly
+/// at UTC midnight: d1 = day 0, d2 = day 1, d3 = day 2 of the epoch.
+fn three_day_rows() -> Vec<LabeledRow> {
+    let mut rows = Vec::new();
+    for day in 0..3i64 {
+        for k in 0..10i64 {
+            rows.push(lrow(day * DAY_MS + k * 1000));
+        }
+    }
+    rows
+}
+
+/// The pinned 3-day scheme: train d1 → test d2, train d1+d2 → test d3;
+/// fold boundaries exactly at day starts; day 1 never tests (empty
+/// training set); deterministic (two calls agree).
+#[test]
+fn cross_day_three_day_archive_folds() {
+    let rows = three_day_rows();
+    let folds = cross_day_walk_forward(&rows, 0, 0, 50, 250);
+    assert_eq!(folds.len(), 2, "3 days → exactly 2 folds (d2, d3 tested)");
+
+    // Fold 0: train d1 (indices 0..10) → test d2 (indices 10..20).
+    assert_eq!(folds[0].train_idx, (0..10).collect::<Vec<usize>>());
+    assert_eq!(folds[0].test_idx, (10..20).collect::<Vec<usize>>());
+    // Fold 1: train d1+d2 (indices 0..20) → test d3 (indices 20..30).
+    assert_eq!(folds[1].train_idx, (0..20).collect::<Vec<usize>>());
+    assert_eq!(folds[1].test_idx, (20..30).collect::<Vec<usize>>());
+
+    // Fold boundaries exactly at day starts: each fold's first test row is
+    // the day's first row (ts multiple of DAY_MS).
+    for fold in &folds {
+        let first_ts = rows[fold.test_idx[0]].ts_ms;
+        assert_eq!(
+            first_ts % DAY_MS,
+            0,
+            "test window starts exactly at a UTC day start"
+        );
+    }
+    // Determinism: pure function of the input.
+    assert_eq!(folds, cross_day_walk_forward(&rows, 0, 0, 50, 250));
+}
+
+/// The purge rule genuinely bites at day boundaries: late previous-day
+/// rows inside `embargo + horizon` of the next day's start are EXCLUDED;
+/// a row exactly `embargo + horizon` away IS kept (strict `<` rule, same
+/// as purged_walk_forward).
+#[test]
+fn cross_day_purge_respected_at_day_boundary() {
+    // Day 1 (day 0): 10 base rows + three late rows 500 ms / exactly
+    // 300 ms / 100 ms before day-2 start (indices 10, 11, 12).
+    let mut rows = Vec::new();
+    for k in 0..10i64 {
+        rows.push(lrow(k * 1000));
+    }
+    rows.push(lrow(DAY_MS - 500));
+    rows.push(lrow(DAY_MS - 300));
+    rows.push(lrow(DAY_MS - 100));
+    // Day 2: 10 rows.
+    for k in 0..10i64 {
+        rows.push(lrow(DAY_MS + k * 1000));
+    }
+    // embargo 50 + horizon 250 → purge = 300 ms.
+    let folds = cross_day_walk_forward(&rows, 0, 0, 50, 250);
+    assert_eq!(folds.len(), 1);
+    let train = &folds[0].train_idx;
+    // All base rows kept (huge gaps).
+    assert_eq!(*train.first().unwrap(), 0);
+    assert!(train.contains(&9));
+    // 500 ms and exactly 300 ms before the day start → KEPT (≥ rule).
+    assert!(train.contains(&10), "500 ms-away row kept");
+    assert!(train.contains(&11), "row exactly embargo+horizon away kept");
+    // 100 ms before the day start → EXCLUDED (label window reaches into
+    // the test day).
+    assert!(!train.contains(&12), "100 ms-away row must be purged");
+    assert_eq!(train.len(), 12, "13 candidates minus the one purged row");
+    assert_eq!(*train.last().unwrap(), 11);
+
+    // Day 3 would train on everything (all gaps ≥ hours) — sanity: add a
+    // day-3 and check the late day-1 rows are all back in the pool.
+    let mut three = rows;
+    for k in 0..2i64 {
+        three.push(lrow(2 * DAY_MS + k * 1000));
+    }
+    let folds3 = cross_day_walk_forward(&three, 0, 0, 50, 250);
+    assert_eq!(folds3.len(), 2);
+    assert!(
+        folds3[1].train_idx.contains(&10)
+            && folds3[1].train_idx.contains(&11)
+            && folds3[1].train_idx.contains(&12),
+        "late day-1 rows are far from day-3 start — all kept"
+    );
+    assert_eq!(
+        folds3[1].train_idx.len(),
+        23,
+        "13 day-1 rows + 10 day-2 rows train the d3 fold"
+    );
+}
+
+/// No leakage: for EVERY fold, every training row is strictly before the
+/// test day's start (no later-day row trains an earlier fold) and every
+/// test row belongs to ONE calendar day; training indices strictly
+/// precede test indices.
+#[test]
+fn cross_day_no_later_day_leakage() {
+    let rows = three_day_rows();
+    let folds = cross_day_walk_forward(&rows, 0, 0, 50, 250);
+    for fold in &folds {
+        let day_start = rows[fold.test_idx[0]].ts_ms - rows[fold.test_idx[0]].ts_ms % DAY_MS;
+        for &i in &fold.train_idx {
+            assert!(
+                rows[i].ts_ms < day_start,
+                "train row {} (ts {}) is not before the test day start {day_start}",
+                i,
+                rows[i].ts_ms
+            );
+        }
+        for &i in &fold.test_idx {
+            assert!(
+                rows[i].ts_ms.div_euclid(DAY_MS) == day_start.div_euclid(DAY_MS),
+                "test row {i} leaves the test day"
+            );
+        }
+        assert!(
+            fold.train_idx.iter().all(|&i| !fold.test_idx.contains(&i)),
+            "train/test sets are disjoint"
+        );
+        assert!(
+            fold.train_idx
+                .iter()
+                .all(|&i| fold.test_idx.first().unwrap() > &i),
+            "training strictly precedes testing (no shuffle)"
+        );
+    }
+}
+
+/// `test_rows` caps each day's test window to its FIRST `test_rows` rows
+/// (0 = the whole day; a cap, not a minimum — a short day tests whole).
+#[test]
+fn cross_day_test_rows_cap() {
+    let rows = three_day_rows();
+    let folds = cross_day_walk_forward(&rows, 0, 4, 50, 250);
+    assert_eq!(folds.len(), 2);
+    assert_eq!(folds[0].test_idx, (10..14).collect::<Vec<usize>>());
+    assert_eq!(folds[1].test_idx, (20..24).collect::<Vec<usize>>());
+    // Training is untouched by the test cap.
+    assert_eq!(folds[0].train_idx, (0..10).collect::<Vec<usize>>());
+    assert_eq!(folds[1].train_idx, (0..20).collect::<Vec<usize>>());
+}
+
+/// `train_rows` caps the training set to the most recent `train_rows`
+/// purged rows before the day start (0 = unlimited, the cross-day
+/// default).
+#[test]
+fn cross_day_train_rows_cap() {
+    let rows = three_day_rows();
+    let folds = cross_day_walk_forward(&rows, 5, 0, 50, 250);
+    assert_eq!(folds.len(), 2);
+    assert_eq!(
+        folds[0].train_idx,
+        (5..10).collect::<Vec<usize>>(),
+        "the LAST 5 day-1 rows train the d2 fold"
+    );
+    assert_eq!(
+        folds[1].train_idx,
+        (15..20).collect::<Vec<usize>>(),
+        "the LAST 5 rows before day-3 start train the d3 fold"
+    );
+}
+
+/// The archive's first day never tests (its would-be training set is
+/// empty → the fold is skipped, same rule as purged_walk_forward); a
+/// single-day archive produces no folds at all.
+#[test]
+fn cross_day_first_day_never_tests() {
+    let single: Vec<LabeledRow> = (0..10).map(|k| lrow(k * 1000)).collect();
+    assert!(
+        cross_day_walk_forward(&single, 0, 0, 50, 250).is_empty(),
+        "one day → no folds (nothing to train on)"
+    );
+    let mut two = single;
+    for k in 0..10i64 {
+        two.push(lrow(DAY_MS + k * 1000));
+    }
+    let folds = cross_day_walk_forward(&two, 0, 0, 50, 250);
+    assert_eq!(folds.len(), 1, "two days → one fold (d1 trains, d2 tests)");
+    assert_eq!(folds[0].train_idx, (0..10).collect::<Vec<usize>>());
+    assert_eq!(folds[0].test_idx, (10..20).collect::<Vec<usize>>());
+    // Empty input is total (no panic, no folds).
+    assert!(cross_day_walk_forward(&[], 0, 0, 50, 250).is_empty());
 }

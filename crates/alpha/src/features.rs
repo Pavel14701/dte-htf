@@ -1,4 +1,5 @@
-//! Streaming feature extraction (`docs/truth_engine_design.md` §2.1).
+//! Streaming feature extraction (`docs/truth_engine_design.md` §2.1) —
+//! **v2 (rework) feature set**.
 //!
 //! One [`FeatureExtractor`] owns an internal [`OrderBook`] and is fed wire
 //! events in stream order. Book events mutate the book and emit exactly one
@@ -12,32 +13,91 @@
 //! markers are ignored (recorder-side drops are a separate data-quality
 //! channel; the venue/replay contract scopes them independently).
 //!
-//! Features (all emitted per book event):
-//! * `ofi_{w}` — Cont–Kukanov–Stoikov L1 order-flow imbalance, aggregated
-//!   with exponential decay over four windows (default 10/50/250/1000 ms):
-//!   on each event with best-level change
-//!   `e = (q_bid_prev − q_ask_prev) − (q_bid − q_ask)`; each accumulator
-//!   decays by `exp(−Δt / τ)` between events. The accumulator is
-//!   **normalized by a per-event EMA of the best-level average quantity**
-//!   `(q_bid1 + q_ask1)/2` — the raw OFI is in qty units (1e-6 coin) and
-//!   would otherwise scale with instrument size; normalized OFI is
-//!   dimensionless and comparable across symbols. The EMA update is
-//!   event-driven (deterministic on the event stream, never wall-clock):
-//!   on each emitted row, with `Δt` = exchange ms since the previous
-//!   emitted row, `α = 1 − exp(−Δt/τ)`, `τ = ofi_qty_ema_half_life_ms /
-//!   ln 2`, `ema ← ema + (obs − ema)·α`; the first observation seeds it.
-//!   Default half-life 300 000 ms (5 min): fast enough to adapt the
-//!   normalizer to an intraday liquidity regime change within minutes,
-//!   slow enough to ignore single-event noise. (It replaces the original
-//!   all-time cumulative mean, which after days of uptime became too inert
-//!   to follow liquidity bursts.) τ = window ms by default; a config
-//!   half-life overrides τ for all OFI windows (`τ = half_life / ln 2`).
-//! * `imbalance_l1 = (b1 − a1)/(b1 + a1)`, `imbalance_l3` over the top-3
-//!   levels per side (present levels only; empty side counts as 0).
-//!   Both are in `[−1, 1]` by construction.
-//! * `trade_rate` — trade count in the rolling `trade_rate_window_ms`
-//!   window (default 1000 ms).
-//! * `spread_ticks = (ask1_raw − bid1_raw) / tick_raw` — fractional ticks.
+//! # The v2 slot contract (`FEATURE_NAMES`, `[f64; 8]`, fixed for WS2/WS3)
+//!
+//! | slot | name | semantics |
+//! |------|------|-----------|
+//! | 0–3 | `ofi_{10,50,250,1000}_raw` | raw OFI, volume-decayed (below) |
+//! | 4 | `imbalance_l1` | raw best-quote imbalance, unchanged from v1 |
+//! | 5 | `cvd` | Cumulative Volume Delta, volume-milestone decay |
+//! | 6 | `trade_rate` | unchanged from v1 |
+//! | 7 | `spread_ticks` | unchanged from v1 |
+//!
+//! Changes from v1 (rework, owner-approved plan — signal features must be
+//! VOLUME-DRIVEN, not time-smoothed):
+//! * the OFI qty-EMA normalizer is **gone** (`ofi_qty_ema_half_life_ms`
+//!   removed from [`FeatureConfig`]); the accumulators are emitted RAW in
+//!   qty units, and the decay now has a traded-VOLUME component (below);
+//! * the OFI sign is the **standard Cont–Kukanov–Stoikov convention** —
+//!   buy-side pressure (bid build / ask deplete, e.g. a buy aggressor
+//!   lifting the best ask) is POSITIVE. The v1 formula
+//!   `e = (q_bid_prev − q_ask_prev) − (q_bid − q_ask)` was the negation;
+//!   v2 accumulates `e = (q_bid − q_bid_prev) − (q_ask − q_ask_prev)`.
+//! * the `imbalance_l3` slot is replaced by `cvd` (slot 5). The retained
+//!   imbalance is the raw best-quote L1 — the queue-relevant book state for
+//!   the queue/toxicity-based rework signal. No EMA anywhere.
+//!
+//! ## `ofi_{w}_raw` — exact recurrence
+//!
+//! On each EMITTED book event `i` (two-sided book, valid book), for each
+//! window `w` with time constant `τ_w` (per-window default `τ_w = window_ms`,
+//! or the `ofi_half_life_ms` override):
+//!
+//! ```text
+//! e_i   = (q_bid_i − q_bid_prev) − (q_ask_i − q_ask_prev)      [qty units]
+//! V_i   = Σ qty of ALL Trade events observed since the previous
+//!         emitted book event (marked or not — tape volume)
+//! acc_w ← acc_w · exp(−Δt_i / τ_w) · exp(−ln2 · V_i / H_w) + e_i
+//! ```
+//!
+//! with `Δt_i` = exchange ms since the previous emitted book event (0 after
+//! a reset) and `H_w = ofi_volume_half_life_lots[w]` the window's
+//! traded-volume half-life: a window forgets half of its accumulator per
+//! `H_w` lots traded, IN ADDITION to its time decay, so flow information
+//! ages on both clocks. Both factors are pure functions of the event stream
+//! (stream order + exchange timestamps — never wall-clock): deterministic
+//! and bit-reproducible. `V_i` is consumed (reset to 0) by every emitted
+//! row; a non-positive / NaN `H_w` disables the volume factor for that
+//! window (factor 1.0; `H_w = +inf` behaves identically by limit). Snapshot
+//! events reset `acc_w` (fresh full-state view) exactly as in v1; the seed
+//! `e` of the restoring snapshot enters with the standard v2 sign.
+//!
+//! ## `cvd` — exact recurrence
+//!
+//! A running signed traded-volume accumulator over the tape, decayed by
+//! volume MILESTONES (not time):
+//!
+//! ```text
+//! on each Trade event, with q = trade qty (raw lots) and
+//! signed = +q (aggressor Buy) / −q (aggressor Sell) / 0 (unmarked):
+//!     cvd ← cvd + signed
+//!     k   = floor((milestone_vol + q) / N)      [N = cvd_decay_lots ≥ 1]
+//!     cvd ← cvd · 0.5^k
+//!     milestone_vol ← (milestone_vol + q) mod N
+//! ```
+//!
+//! i.e. the accumulator halves once per `N` lots of tape volume (ALL
+//! trades drive milestones; unmarked trades contribute volume but no
+//! direction). A single trade larger than `N` fires `floor(q/N)`
+//! milestones at once (`0.5^k`, computed by `powi` — exact IEEE-754
+//! multiplication, underflowing to 0 deterministically). The emitted value
+//! is the raw signed qty accumulator — no normalization, no EMA.
+//!
+//! ## Market-toxicity mark-out (NOT a slot)
+//!
+//! [`FeatureExtractor::toxicity_markout`] maintains a rolling mean of the
+//! signed mark-out of the LAST `M` observed tape trades against the mid:
+//! for each **marked** trade (aggressor Buy/Sell), once the first emitted
+//! row at `ts ≥ trade_ts + toxicity_markout_ms` exists,
+//! `markout = (mid_row − trade_price) · sign` (price units; sign +1 buy /
+//! −1 sell) enters a FIFO window of `M = toxicity_markout_trades` samples.
+//! Positive = mid drifted in the aggressor's direction (favorable);
+//! negative = adverse (toxic flow). This is a **market-level toxicity
+//! proxy over the public tape** — NOT the strategy's own-fill mark-out:
+//! the extractor never sees fills, only the venue's public trades, so it
+//! measures how the tape drifts after aggressive flow (adverse-selection
+//! regime), which WS3 wires as a strategy input; own-fill mark-out remains
+//! the engine/backtester's domain (it alone knows which fills were ours).
 //!
 //! **Labels are future mid returns** — [`label_rows`] attaches
 //! `label = (mid(t+h) − mid(t)) / mid(t)` using the first row at least `h`
@@ -46,11 +106,12 @@
 //! data end). Future mid is used ONLY for labels, never as a feature.
 //!
 //! Integer-first: qtys/prices stay `i64`/`i128` until the single output
-//! conversion per row; `f64` appears in OFI accumulators (decay is
+//! conversion per row; `f64` appears in OFI/CVD accumulators (decay is
 //! inherently fractional) and in the emitted row.
 
 use std::collections::VecDeque;
 
+use dte_core::events::Aggressor;
 use dte_core::events::SnapshotKind;
 use dte_core::events::UpdateKind;
 use dte_core::fixed::Tick;
@@ -62,20 +123,31 @@ use core::f64::consts::LN_2;
 
 /// Number of OFI decay windows (10/50/250/1000 by default).
 pub const OFI_WINDOWS: usize = 4;
-/// Feature count in [`FeatureRow::feature_vector`] / [`LabeledRow::features`].
+/// Feature count in [`FeatureRow::feature_vector`] / [`LabeledRow::features`]
+/// (pinned at 8 — the WS2/WS3 slot contract; see [`FEATURE_NAMES`]).
 pub const N_FEATURES: usize = 8;
-/// Feature names in [`FeatureRow::feature_vector`] order (the design
-/// contract §2.1: OFI ×4, imbalance ×2, trade rate, spread).
+/// Feature names in [`FeatureRow::feature_vector`] order — the **v2
+/// (rework) slot contract**, fixed for WS2/WS3:
+/// OFI ×4 (raw, volume-decayed, standard CKS sign), `imbalance_l1`
+/// (unchanged raw best-quote imbalance), `cvd` (new, replaces the v1
+/// `imbalance_l3` slot), `trade_rate`, `spread_ticks` (both unchanged).
 pub const FEATURE_NAMES: [&str; N_FEATURES] = [
-    "ofi_10",
-    "ofi_50",
-    "ofi_250",
-    "ofi_1000",
+    "ofi_10_raw",
+    "ofi_50_raw",
+    "ofi_250_raw",
+    "ofi_1000_raw",
     "imbalance_l1",
-    "imbalance_l3",
+    "cvd",
     "trade_rate",
     "spread_ticks",
 ];
+
+/// Upper bound on the pending mark-out trades (`FeatureExtractor`
+/// toxicity state): book events finalize pending trades, so pending grows
+/// only when the tape flows while no row is emitted (halt / long gap).
+/// The OLDEST pending trade is dropped beyond the cap — a documented
+/// data-quality guard, unreachable on dense archives.
+const TOX_PENDING_CAP: usize = 4096;
 
 /// Extractor configuration. Passed to every
 /// [`FeatureExtractor::on_event`] call — the same config must be used for
@@ -90,50 +162,65 @@ pub struct FeatureConfig {
     /// from this half-life (`τ = half_life / ln 2`) instead of the
     /// per-window default `τ = window_ms`.
     pub ofi_half_life_ms: Option<i64>,
-    /// Half-life (ms, exchange time) of the EMA over the best-level average
-    /// quantity `(q_bid1 + q_ask1)/2` used to normalize OFI. Per-event
-    /// deterministic update (`α = 1 − exp(−Δt/τ)`, `τ = half_life / ln 2`,
-    /// seeded by the first observation) — see the module docs. Default
-    /// 300 000 ms = 5 min: an intraday liquidity burst must move the
-    /// normalizer on the scale of minutes, while single-event spikes must
-    /// not. Values ≤ 0 are clamped to 1 ms.
-    pub ofi_qty_ema_half_life_ms: i64,
-    /// Rolling window for `trade_rate` (ms).
+    /// Per-window traded-volume half-life of the OFI volume decay, in RAW
+    /// QTY units ("lots"; 1 lot = 1e-6 coin at `QTY_SCALE` — the same unit
+    /// the strategy's `lot_step_raw` speaks). Window `w`'s accumulator
+    /// forgets half of its history per `ofi_volume_half_life_lots[w]` lots
+    /// of tape volume, in ADDITION to the time decay — see the module docs
+    /// recurrence. Defaults are proportional to the time windows
+    /// (10_000 lots per window-ms — ETH-class 0.01 coin per ms of tape);
+    /// per-symbol tuning expected. A value ≤ 0 or NaN disables the volume
+    /// factor for that window (+inf behaves identically by limit).
+    pub ofi_volume_half_life_lots: [f64; OFI_WINDOWS],
+    /// CVD volume-milestone decay scale, in raw qty lots: the CVD
+    /// accumulator halves once per this much tape volume (ALL trades,
+    /// marked or not). Clamped to ≥ 1 at use. Default 1_000_000 = 1.0 coin
+    /// at the 1e-6 qty scale (ETH-class placeholder — tune per symbol).
+    pub cvd_decay_lots: i64,
+    /// Mark-out horizon (exchange ms) of the market-toxicity proxy
+    /// ([`FeatureExtractor::toxicity_markout`]): each marked tape trade is
+    /// marked against the first emitted row at least this much later.
+    /// Default 100 ms (the rework's pinned mark-out horizon).
+    pub toxicity_markout_ms: i64,
+    /// Rolling window (trades) of the toxicity mark-out mean. Clamped to
+    /// ≥ 1 at use. Default 100 trades.
+    pub toxicity_markout_trades: usize,
+    /// Rolling window for `trade_rate` (ms) — unchanged from v1.
     pub trade_rate_window_ms: i64,
 }
 
 impl Default for FeatureConfig {
-    /// Defaults per the design contract §2.1: OFI windows 10/50/250/1000 ms,
-    /// τ = window (no half-life override), OFI qty-normalizer EMA half-life
-    /// 5 min, trade rate window 1000 ms. The tick default is the ETH-class
-    /// 0.01 (raw 100) — a placeholder; real callers MUST set the
-    /// instrument tick.
+    /// Defaults: OFI windows 10/50/250/1000 ms (τ = window, no half-life
+    /// override), volume half-lives proportional to the windows at
+    /// 10_000 lots per window-ms (ETH-class ≈ 0.01 coin per ms of tape),
+    /// CVD milestone 1_000_000 lots (≈ 1 coin), toxicity mark-out 100 ms
+    /// over the last 100 trades, trade rate window 1000 ms. The tick
+    /// default is the ETH-class 0.01 (raw 100) — a placeholder; real
+    /// callers MUST set the instrument tick.
     fn default() -> FeatureConfig {
         FeatureConfig {
             tick: Tick::from_raw(100).expect("tick placeholder is valid"),
             ofi_windows_ms: [10, 50, 250, 1000],
             ofi_half_life_ms: None,
-            ofi_qty_ema_half_life_ms: 300_000,
+            ofi_volume_half_life_lots: [100_000.0, 500_000.0, 2_500_000.0, 10_000_000.0],
+            cvd_decay_lots: 1_000_000,
+            toxicity_markout_ms: 100,
+            toxicity_markout_trades: 100,
             trade_rate_window_ms: 1000,
         }
     }
 }
 
 impl FeatureConfig {
-    /// Decay time constant τ (ms) for one OFI window under this config.
+    /// Decay time constant τ (ms) for one OFI window under this config
+    /// (the TIME component of the two-component v2 decay — unchanged v1
+    /// semantics).
     #[must_use]
     pub fn ofi_tau_ms(&self, window_ms: i64) -> f64 {
         match self.ofi_half_life_ms {
             Some(half_life) => (half_life.max(1)) as f64 / LN_2,
             None => (window_ms.max(1)) as f64,
         }
-    }
-
-    /// Decay time constant τ (ms) of the OFI qty-normalizer EMA
-    /// (`τ = ofi_qty_ema_half_life_ms / ln 2`, clamped positive).
-    #[must_use]
-    pub fn ofi_qty_ema_tau_ms(&self) -> f64 {
-        (self.ofi_qty_ema_half_life_ms.max(1)) as f64 / LN_2
     }
 }
 
@@ -147,18 +234,19 @@ pub struct FeatureRow {
     pub ts_ms: i64,
     /// Mid price `(bid1_raw + ask1_raw) / (2 · PRICE_SCALE)` in price units.
     pub mid: f64,
-    /// Normalized OFI, 10 ms decay window.
+    /// Raw OFI, 10 ms decay window (standard CKS sign: buy pressure > 0).
     pub ofi_10: f64,
-    /// Normalized OFI, 50 ms decay window.
+    /// Raw OFI, 50 ms decay window.
     pub ofi_50: f64,
-    /// Normalized OFI, 250 ms decay window.
+    /// Raw OFI, 250 ms decay window.
     pub ofi_250: f64,
-    /// Normalized OFI, 1000 ms decay window.
+    /// Raw OFI, 1000 ms decay window.
     pub ofi_1000: f64,
-    /// Top-of-book imbalance in `[−1, 1]`.
+    /// Top-of-book (best-quote) imbalance in `[−1, 1]` — unchanged v1.
     pub imbalance_l1: f64,
-    /// Top-3-levels imbalance in `[−1, 1]`.
-    pub imbalance_l3: f64,
+    /// Cumulative Volume Delta with volume-milestone decay (raw signed
+    /// qty units; buys positive).
+    pub cvd: f64,
     /// Trades in the rolling window (count as `f64` for the matrix).
     pub trade_rate: f64,
     /// Spread in (fractional) ticks.
@@ -166,7 +254,8 @@ pub struct FeatureRow {
 }
 
 impl FeatureRow {
-    /// Feature vector in [`FEATURE_NAMES`] order — the design-matrix row.
+    /// Feature vector in [`FEATURE_NAMES`] order — the design-matrix row
+    /// (the fixed v2 slot contract for WS2/WS3).
     #[must_use]
     pub fn feature_vector(&self) -> [f64; N_FEATURES] {
         [
@@ -175,7 +264,7 @@ impl FeatureRow {
             self.ofi_250,
             self.ofi_1000,
             self.imbalance_l1,
-            self.imbalance_l3,
+            self.cvd,
             self.trade_rate,
             self.spread_ticks,
         ]
@@ -238,7 +327,20 @@ pub fn label_rows(rows: &[FeatureRow], horizon_ms: i64) -> Vec<LabeledRow> {
     out
 }
 
-/// Streaming feature extractor over a wire-event stream (§2.1).
+/// A marked tape trade awaiting its toxicity mark-out mid (stream-order
+/// FIFO; finalized by the first emitted row at
+/// `ts_ms ≥ trade_ts + toxicity_markout_ms`).
+struct ToxPending {
+    /// Trade time (exchange ms).
+    ts_ms: i64,
+    /// Execution price (raw fixed units; converted to price units at
+    /// finalize time).
+    price_raw: i64,
+    /// Aggressor direction: +1.0 buy / −1.0 sell (only marked trades enter).
+    sign: f64,
+}
+
+/// Streaming feature extractor over a wire-event stream (§2.1, v2).
 ///
 /// Feed events strictly in stream order (`ts_local`, ties by sequence —
 /// the replay order). The extractor owns its book: snapshot semantics
@@ -252,24 +354,35 @@ pub fn label_rows(rows: &[FeatureRow], horizon_ms: i64) -> Vec<LabeledRow> {
 /// snapshot-bearing book event: (a) plain deltas (`SnapshotKind::None`)
 /// are counted ([`FeatureExtractor::book_events_suppressed`]) and dropped
 /// — applying them to the frozen pre-gap book would fabricate state; (b)
-/// no feature rows are emitted and the OFI/qty-EMA state is not updated.
-/// Trade/Funding/RefPrice events are self-contained observations and keep
-/// updating their auxiliary state. Validity is restored by the next book
-/// event carrying any non-`None` [`SnapshotKind`] (`Replace` from a real
-/// venue, or the synthetic-harness `Incremental`): the existing snapshot
-/// contract clears the book before applying, which re-derives full state;
-/// the restoring event emits a row like any snapshot.
+/// no feature rows are emitted and the OFI state is not updated. The CVD /
+/// volume-clock / toxicity state is TRADE-driven (self-contained
+/// observations) and keeps updating, exactly like the trade-rate window.
+/// Validity is restored by the next book event carrying any non-`None`
+/// [`SnapshotKind`] (`Replace` from a real venue, or the synthetic-harness
+/// `Incremental`): the existing snapshot contract clears the book before
+/// applying, which re-derives full state; the restoring event emits a row
+/// like any snapshot.
 pub struct FeatureExtractor {
     book: OrderBook,
-    /// OFI accumulators, one per configured window.
+    /// Raw OFI accumulators, one per configured window (v2: no
+    /// normalization — emitted verbatim).
     ofi_acc: [f64; OFI_WINDOWS],
-    /// Exchange ms of the last OFI accumulation (decay clock).
+    /// Exchange ms of the last OFI accumulation (time-decay clock).
     ofi_last_ts_ms: Option<i64>,
-    /// EMA of the best-level average qty (OFI normalizer, N3.1 — replaced
-    /// the all-time cumulative mean).
-    qty_ema: f64,
-    /// Exchange ms of the last qty-EMA observation (per-event decay clock).
-    qty_ema_last_ts_ms: Option<i64>,
+    /// Traded tape volume (raw qty) since the last EMITTED book event —
+    /// the volume-decay clock `V_i` of the OFI recurrence (consumed/reset
+    /// by every emitted row).
+    ofi_vol_pending: i128,
+    /// CVD accumulator (raw signed qty units).
+    cvd: f64,
+    /// Traded volume (raw qty) accumulated toward the next CVD milestone;
+    /// always in `[0, cvd_decay_lots)` after each trade.
+    cvd_milestone_vol: i64,
+    /// Marked trades awaiting their toxicity mark-out mid (FIFO).
+    tox_pending: VecDeque<ToxPending>,
+    /// Finalized toxicity mark-outs, oldest first, capped at
+    /// `toxicity_markout_trades` (the rolling window).
+    tox_markouts: VecDeque<f64>,
     /// Exchange ms of trades inside the rolling window (front = oldest).
     trades: VecDeque<i64>,
     /// Last funding rate seen (1e-9 fixed), auxiliary state for the
@@ -307,8 +420,11 @@ impl FeatureExtractor {
             book: OrderBook::new(),
             ofi_acc: [0.0; OFI_WINDOWS],
             ofi_last_ts_ms: None,
-            qty_ema: 0.0,
-            qty_ema_last_ts_ms: None,
+            ofi_vol_pending: 0,
+            cvd: 0.0,
+            cvd_milestone_vol: 0,
+            tox_pending: VecDeque::new(),
+            tox_markouts: VecDeque::new(),
             trades: VecDeque::new(),
             last_funding_rate_e9: None,
             last_mark_raw: None,
@@ -353,8 +469,48 @@ impl FeatureExtractor {
             }
             WireEvent::Trade(t) => {
                 let ts = t.ts.exchange_ms;
+                let qty_raw = t.qty.raw();
                 self.trades.push_back(ts);
                 self.prune_trades(ts, cfg.trade_rate_window_ms);
+                // OFI volume clock: ALL tape volume (marked or not) ages
+                // the flow state — consumed by the next emitted row.
+                self.ofi_vol_pending += i128::from(qty_raw);
+                // CVD: signed accumulation + volume-milestone decay (see
+                // the module docs recurrence; milestone volume counts ALL
+                // trades, direction needs the aggressor mark).
+                let signed = match t.aggressor {
+                    Some(Aggressor::Buy) => qty_raw as f64,
+                    Some(Aggressor::Sell) => -(qty_raw as f64),
+                    None => 0.0,
+                };
+                self.cvd += signed;
+                let n = i128::from(cfg.cvd_decay_lots.max(1));
+                let total = i128::from(self.cvd_milestone_vol) + i128::from(qty_raw);
+                // Milestones fired by this trade, closed-form (the naive
+                // while-loop would be quadratic on oversized prints);
+                // 0.5^k is exact IEEE-754 multiplication underflowing to 0
+                // deterministically for k ≥ 1075.
+                let k = (total / n).min(i32::MAX as i128) as i32;
+                if k > 0 {
+                    self.cvd *= 0.5_f64.powi(k);
+                }
+                self.cvd_milestone_vol = (total % n) as i64;
+                // Market toxicity: marked trades await their mark-out mid.
+                // Unmarked trades carry no direction — skipped (documented).
+                if let Some(a) = t.aggressor {
+                    let sign = match a {
+                        Aggressor::Buy => 1.0,
+                        Aggressor::Sell => -1.0,
+                    };
+                    if self.tox_pending.len() == TOX_PENDING_CAP {
+                        self.tox_pending.pop_front();
+                    }
+                    self.tox_pending.push_back(ToxPending {
+                        ts_ms: ts,
+                        price_raw: t.price.raw(),
+                        sign,
+                    });
+                }
             }
             WireEvent::Funding(f) => self.last_funding_rate_e9 = Some(f.rate_e9),
             WireEvent::RefPrice(r) => {
@@ -367,11 +523,9 @@ impl FeatureExtractor {
             // full state; see the type docs). The pre-gap OFI history is
             // discontinuous with the post-gap stream (the missing range
             // carried events the accumulators never saw) → reset the OFI
-            // state here as well as at the restoring snapshot. The qty-EMA
-            // keeps its VALUE (a liquidity-regime estimate, not event
-            // flow); its clock is deliberately NOT reset, so the elapsed
-            // gap decays it toward the first post-gap observation (a gap
-            // ≫ half-life effectively re-seeds it).
+            // state here as well as at the restoring snapshot. The
+            // trade-driven state (CVD, volume clock, toxicity) is
+            // self-contained and keeps updating.
             WireEvent::Gap { .. } => {
                 self.gaps_seen += 1;
                 if !self.book_invalid {
@@ -387,8 +541,8 @@ impl FeatureExtractor {
     }
 
     /// Apply one book batch (inline delta or large batch): gap-suppression
-    /// gate, snapshot clear, update application, OFI accumulation, row
-    /// emission.
+    /// gate, snapshot clear, update application, OFI accumulation, toxicity
+    /// finalization, row emission.
     fn apply_book_batch(
         &mut self,
         ts_ms: i64,
@@ -400,7 +554,7 @@ impl FeatureExtractor {
         // While the book is invalid (post-gap), plain deltas ride on top
         // of a frozen pre-gap view of state that was never received —
         // applying them would fabricate book content. Drop them, counted:
-        // no book mutation, no OFI/qty-EMA update, no feature row. A
+        // no book mutation, no OFI update, no feature row. A
         // snapshot-bearing event (any non-None SnapshotKind) restores
         // validity below: the snapshot contract clears the book before
         // applying, which re-derives full state (venue contract: after a
@@ -417,7 +571,7 @@ impl FeatureExtractor {
             self.ofi_acc = [0.0; OFI_WINDOWS];
             self.ofi_last_ts_ms = None;
         }
-        // Best-level quantities BEFORE the event (pinned OFI e_n formula).
+        // Best-level quantities BEFORE the event (v2 e_i formula).
         let qb_prev = self.book.best_bid_qty().map_or(0i64, |q| q.raw());
         let qa_prev = self.book.best_ask_qty().map_or(0i64, |q| q.raw());
 
@@ -440,50 +594,33 @@ impl FeatureExtractor {
         let qb_new = self.book.best_bid_qty().map_or(0i64, |q| q.raw());
         let qa_new = self.book.best_ask_qty().map_or(0i64, |q| q.raw());
 
-        // e_n = (q_bid_prev − q_ask_prev) − (q_bid − q_ask)  (qty units).
-        let e = ((i128::from(qb_prev) - i128::from(qa_prev))
-            - (i128::from(qb_new) - i128::from(qa_new))) as f64;
+        // v2 OFI event, STANDARD Cont–Kukanov–Stoikov sign: bid build /
+        // ask deplete (buy pressure, e.g. a buy aggressor lifting the
+        // best ask) is POSITIVE. (The v1 formula
+        // `(q_bid_prev − q_ask_prev) − (q_bid − q_ask)` was the negation.)
+        let e = ((i128::from(qb_new) - i128::from(qb_prev))
+            - (i128::from(qa_new) - i128::from(qa_prev))) as f64;
 
-        // Exponential decay since the last accumulation, then accumulate.
+        // Two-component decay since the last accumulation: time (v1
+        // semantics) × traded volume (v2). V_i = tape volume since the
+        // previous emitted row; consumed (reset) by THIS row.
         let dt = match self.ofi_last_ts_ms {
             Some(prev) => (ts_ms - prev).max(0) as f64,
             None => 0.0,
         };
+        let vol = self.ofi_vol_pending as f64;
         for (w, window_ms) in cfg.ofi_windows_ms.iter().enumerate() {
-            let tau = cfg.ofi_tau_ms(*window_ms);
-            self.ofi_acc[w] = self.ofi_acc[w] * (-dt / tau).exp() + e;
+            let time_factor = (-dt / cfg.ofi_tau_ms(*window_ms)).exp();
+            let half_lots = cfg.ofi_volume_half_life_lots[w];
+            let vol_factor = if half_lots.is_finite() && half_lots > 0.0 {
+                (-LN_2 * vol / half_lots).exp()
+            } else {
+                1.0 // disabled (≤ 0 / NaN); +inf behaves identically by limit
+            };
+            self.ofi_acc[w] = self.ofi_acc[w] * time_factor * vol_factor + e;
         }
         self.ofi_last_ts_ms = Some(ts_ms);
-
-        // Normalizer: per-event EMA of the best-level average qty (N3.1 —
-        // replaced the all-time cumulative mean, which became too inert to
-        // intraday liquidity bursts after days of uptime). Deterministic,
-        // event-driven update (never wall-clock): with Δt = exchange ms
-        // since the previous EMITTED row, α = 1 − exp(−Δt/τ),
-        // τ = ofi_qty_ema_half_life_ms / ln 2 (default half-life 5 min),
-        // ema ← ema + (obs − ema)·α; the first observation seeds it.
-        let obs = (qb_new as f64 + qa_new as f64) / 2.0;
-        let qty_mean = match self.qty_ema_last_ts_ms {
-            None => {
-                self.qty_ema_last_ts_ms = Some(ts_ms);
-                self.qty_ema = obs; // seed
-                obs
-            }
-            Some(prev) => {
-                let dt = (ts_ms - prev).max(0) as f64;
-                let alpha = 1.0 - (-dt / cfg.ofi_qty_ema_tau_ms()).exp();
-                self.qty_ema += (obs - self.qty_ema) * alpha;
-                self.qty_ema_last_ts_ms = Some(ts_ms);
-                self.qty_ema
-            }
-        };
-        let norm = |acc: f64| -> f64 {
-            if qty_mean > 0.0 {
-                acc / qty_mean
-            } else {
-                0.0
-            }
-        };
+        self.ofi_vol_pending = 0;
 
         let b1 = qb_new as f64;
         let a1 = qa_new as f64;
@@ -492,25 +629,26 @@ impl FeatureExtractor {
         } else {
             0.0
         };
-        let (b3, a3) = self.top3_sums();
-        let imb3 = if b3 + a3 > 0.0 {
-            (b3 - a3) / (b3 + a3)
-        } else {
-            0.0
-        };
 
         self.prune_trades(ts_ms, cfg.trade_rate_window_ms);
 
         let mid = (bid_p.raw() + ask_p.raw()) as f64 / (2.0 * PRICE_SCALE as f64);
+
+        // Finalize toxicity mark-outs: every pending marked trade whose
+        // horizon elapsed by THIS row gets the row's mid (the first
+        // available mid at ts ≥ trade_ts + markout_ms — during a gap the
+        // mid is unknown, so the mark-out waits for the restore).
+        self.finalize_toxicity(ts_ms, mid, cfg);
+
         let row = FeatureRow {
             ts_ms,
             mid,
-            ofi_10: norm(self.ofi_acc[0]),
-            ofi_50: norm(self.ofi_acc[1]),
-            ofi_250: norm(self.ofi_acc[2]),
-            ofi_1000: norm(self.ofi_acc[3]),
+            ofi_10: self.ofi_acc[0],
+            ofi_50: self.ofi_acc[1],
+            ofi_250: self.ofi_acc[2],
+            ofi_1000: self.ofi_acc[3],
             imbalance_l1: imb1,
-            imbalance_l3: imb3,
+            cvd: self.cvd,
             trade_rate: self.trades.len() as f64,
             spread_ticks: (ask_p.raw() - bid_p.raw()) as f64 / cfg.tick.raw() as f64,
         };
@@ -518,19 +656,25 @@ impl FeatureExtractor {
         out.push(row);
     }
 
-    /// Sum of the top-3 level quantities per side (present levels only).
-    fn top3_sums(&self) -> (f64, f64) {
-        let mut b = 0.0;
-        let mut a = 0.0;
-        for i in 0..3 {
-            if let Some((_, q)) = self.book.bids().level(i) {
-                b += q as f64;
-            }
-            if let Some((_, q)) = self.book.asks().level(i) {
-                a += q as f64;
+    /// Move every pending marked trade with
+    /// `ts_ms − trade_ts ≥ toxicity_markout_ms` into the rolling mark-out
+    /// window, marked against `mid` (price units), and cap the window at
+    /// `toxicity_markout_trades` (oldest dropped). FIFO by stream order.
+    fn finalize_toxicity(&mut self, ts_ms: i64, mid: f64, cfg: &FeatureConfig) {
+        let horizon = cfg.toxicity_markout_ms.max(0);
+        while let Some(p) = self.tox_pending.front() {
+            if ts_ms.saturating_sub(p.ts_ms) >= horizon {
+                let markout = (mid - p.price_raw as f64 / PRICE_SCALE as f64) * p.sign;
+                self.tox_markouts.push_back(markout);
+                self.tox_pending.pop_front();
+            } else {
+                break;
             }
         }
-        (b, a)
+        let cap = cfg.toxicity_markout_trades.max(1);
+        while self.tox_markouts.len() > cap {
+            self.tox_markouts.pop_front();
+        }
     }
 
     /// Drop trades older than `ts_ms − window_ms` (amortized O(1)).
@@ -587,6 +731,36 @@ impl FeatureExtractor {
         self.book_invalid
     }
 
+    /// Market-toxicity mark-out: rolling mean of the signed mark-outs of
+    /// the last `toxicity_markout_trades` MARKED tape trades,
+    /// `(mid(t+horizon) − trade_price) · sign` in price units
+    /// (sign +1 buy / −1 sell; positive = favorable drift for the
+    /// aggressor, negative = toxic flow). `None` until the first mark-out
+    /// is finalized (a marked trade + a row at least `toxicity_markout_ms`
+    /// later).
+    ///
+    /// **This is a MARKET-level proxy over the public tape, NOT the
+    /// strategy's own-fill mark-out** — the extractor never sees fills,
+    /// only venue trades; own-fill toxicity remains the engine/backtester
+    /// domain (it alone knows which fills were ours). Not part of the
+    /// 8-slot [`FEATURE_NAMES`] contract; WS3 consumes it via this
+    /// accessor.
+    #[must_use]
+    pub fn toxicity_markout(&self) -> Option<f64> {
+        let n = self.tox_markouts.len();
+        if n == 0 {
+            return None;
+        }
+        Some(self.tox_markouts.iter().sum::<f64>() / n as f64)
+    }
+
+    /// Number of finalized mark-out samples currently in the rolling
+    /// toxicity window (observability for tests/orchestrator).
+    #[must_use]
+    pub fn toxicity_markout_samples(&self) -> usize {
+        self.tox_markouts.len()
+    }
+
     /// Last funding rate (1e-9 fixed), if any funding event was seen.
     #[must_use]
     pub const fn last_funding_rate_e9(&self) -> Option<i64> {
@@ -618,7 +792,7 @@ mod tests {
             ofi_250: 3.0,
             ofi_1000: 4.0,
             imbalance_l1: 5.0,
-            imbalance_l3: 6.0,
+            cvd: 6.0,
             trade_rate: 7.0,
             spread_ticks: 8.0,
             ..FeatureRow::default()

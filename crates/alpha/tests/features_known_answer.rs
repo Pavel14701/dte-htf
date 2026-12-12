@@ -1,7 +1,13 @@
 //! Known-answer tests for the streaming features and the purge rule
-//! (gates 1–3 of the PR 5 test plan), plus the review-fix gates:
-//! qty-EMA OFI normalizer (N3.1), Gap invalidation/suppression (N3.2),
-//! and the label_rows two-pointer scan (N3.3, oracle + perf smoke).
+//! (gates 1–3 of the PR 5 test plan), updated for the **v2 (rework)
+//! feature set**: raw volume-decayed OFI (standard CKS sign), CVD with
+//! volume-milestone decay, and the review-fix gates Gap
+//! invalidation/suppression (N3.2) and the label_rows two-pointer scan
+//! (N3.3, oracle + perf smoke).
+//!
+//! The v1 qty-EMA OFI normalizer tests are GONE by design (the EMA is
+//! removed from the extractor); their independent-recomputation discipline
+//! carries over to the new two-component (time × volume) decay recurrence.
 
 use core::f64::consts::LN_2;
 use dte_alpha::{
@@ -10,7 +16,7 @@ use dte_alpha::{
 };
 use dte_core::book::Side;
 use dte_core::events::{
-    BookBatch, BookDelta, BookUpdate, FixedVec, SnapshotKind, Trade, Ts, UpdateKind,
+    Aggressor, BookBatch, BookDelta, BookUpdate, FixedVec, SnapshotKind, Trade, Ts, UpdateKind,
 };
 use dte_core::fixed::{Price, Qty};
 use dte_recfmt::WireEvent;
@@ -84,14 +90,16 @@ fn snapshot_inline(ms: i64, seq: u64, updates: &[BookUpdate]) -> WireEvent {
     })
 }
 
-/// Self-contained trade (tracked even while the book is invalid).
-fn trade(ms: i64) -> WireEvent {
+/// Self-contained public trade with explicit aggressor / qty / price
+/// (tracked — and now also CVD/toxicity/volume-clock state — even while
+/// the book is invalid).
+fn trade(ms: i64, price_raw: i64, qty_raw: i64, aggressor: Option<Aggressor>) -> WireEvent {
     WireEvent::Trade(Trade {
         ts: ts(ms),
         trade_id: 1,
-        price: Price::from_raw(MID).expect("price > 0"),
-        qty: Qty::from_raw(1).expect("qty >= 0"),
-        aggressor: None,
+        price: Price::from_raw(price_raw).expect("price > 0"),
+        qty: Qty::from_raw(qty_raw).expect("qty >= 0"),
+        aggressor,
     })
 }
 
@@ -112,30 +120,40 @@ fn cfg() -> FeatureConfig {
 /// Extract rows for a list of events (one row per book event with both
 /// sides live).
 fn run(events: &[WireEvent]) -> Vec<FeatureRow> {
-    let cfg = cfg();
+    run_with(&cfg(), events)
+}
+
+/// [`run`] with an explicit config (for tests overriding knobs).
+fn run_with(cfg: &FeatureConfig, events: &[WireEvent]) -> Vec<FeatureRow> {
     let mut ex = FeatureExtractor::new();
     let mut out = Vec::new();
     let mut scratch = Vec::new();
     for ev in events {
-        ex.on_event_into(ev, &cfg, &mut scratch);
+        ex.on_event_into(ev, cfg, &mut scratch);
         out.append(&mut scratch);
     }
     out
 }
 
-/// Gate 1: OFI arithmetic per the pinned Cont–Kukanov–Stoikov L1 formula
-/// `e = (q_bid_prev − q_ask_prev) − (q_bid − q_ask)` — both increase and
-/// decrease cases, with per-window exponential decay verified against an
-/// independent recomputation (`exp(−Δt/τ)` in the test itself).
+/// Gate 1 (v2): RAW OFI arithmetic — the pinned v2 event
+/// `e = (q_bid − q_bid_prev) − (q_ask − q_ask_prev)` (STANDARD
+/// Cont–Kukanov–Stoikov sign: bid build / ask deplete — buy pressure — is
+/// POSITIVE; the v1 formula was the negation, so every nonzero v1
+/// expectation flips sign here), accumulated RAW in qty units (the v1
+/// qty-EMA normalizer is gone), with the two-component per-window decay
+/// `acc ← acc · exp(−Δt/τ_w) · exp(−ln2·V/H_w) + e` verified against an
+/// independent recomputation (time AND volume factors recomputed in the
+/// test; V = tape volume since the previous emitted row).
 #[test]
-fn ofi_known_answer() {
-    // t=1000: seed both best levels 10/10 → e = 0 (prev 0/0 vs 10/10 gives
-    // (0−0) − (10−10) = 0), no accumulation.
-    // t=1005: bid qty 10→15 (increase) → e = (10−10) − (15−10) = −5.
-    // t=1005: ask qty 10→6  (decrease) → e = (15−10) − (15−6)  = −4.
-    //   Same millisecond → dt = 0 → decay 1 in every window.
-    // t=1030: bid qty 15→3  (decrease) → e = (15−6) − (3−6)   = +18.
-    //   dt = 25 ms → per-window decay exp(−25/τ), τ ∈ {10,50,250,1000}.
+fn ofi_raw_known_answer() {
+    // t=1000: seed both best levels 10/10 → e = (10−0) − (10−0) = 0.
+    // t=1005: bid qty 10→15 (bid BUILD) → e = (15−10) − (10−10) = +5.
+    // t=1005: ask qty 10→6  (ask DEPLETE) → e = (15−15) − (6−10)  = +4.
+    //   Same millisecond → dt = 0, no trades yet (V = 0) → decay 1.
+    // Trades at t=1020: two prints of 300 lots (tape volume V = 600).
+    // t=1030: bid qty 15→3  (bid DEPLETE) → e = (3−15) − (6−6)   = −12.
+    //   dt = 25 ms → time decay exp(−25/τ), τ ∈ {10,50,250,1000};
+    //   volume decay exp(−ln2·600/H_w), H = config defaults.
     let events = [
         delta(
             1000,
@@ -144,95 +162,311 @@ fn ofi_known_answer() {
         ),
         delta(1005, 2, &[set(Side::Bid, MID, 15)]),
         delta(1005, 3, &[set(Side::Ask, MID + TICK, 6)]),
+        trade(1020, MID + TICK, 300, Some(Aggressor::Buy)),
+        trade(1020, MID + TICK, 300, Some(Aggressor::Sell)),
         delta(1030, 4, &[set(Side::Bid, MID, 3)]),
     ];
     let rows = run(&events);
     assert_eq!(rows.len(), 4, "one row per book event");
 
-    // Normalizer: per-event EMA of the best-level average qty (N3.1),
-    // recomputed here independently of the extractor. First observation
-    // seeds it; per step `ema += (obs − ema)·(1 − exp(−Δt/τ))` with
-    // τ = 300_000 ms / ln 2 (the default 5-min half-life). Observations:
-    // (10+10)/2 = 10 seeds; (15+10)/2 = 12.5 at Δt = 5 ms; (15+6)/2 =
-    // 10.5 at Δt = 0 (α = 0 → unchanged); (3+6)/2 = 4.5 at Δt = 25 ms.
-    // These are the NEW correct values under the EMA normalizer — the old
-    // cumulative-mean normalizers (10 / 11.25 / 11 / 9.375) are gone by
-    // design: the EMA stays at the CURRENT liquidity level (≈ 10.00003 /
-    // 9.99968 here) instead of dragging in the whole history.
-    let tau_ema = 300_000.0 / LN_2;
-    let mut ema = 10.0_f64; // row 0 seeds the EMA
-    ema += (12.5 - ema) * (1.0 - (-5.0 / tau_ema).exp()); // row 1, Δt = 5 ms
-    let ema_rows_12 = ema; // row 2: Δt = 0 → α = 0 → unchanged
-    ema += (4.5 - ema) * (1.0 - (-25.0 / tau_ema).exp()); // row 3, Δt = 25 ms
-    let ema_row_3 = ema;
-
-    // Row 1: e = 0 → all OFI 0.
+    let cfg = cfg();
+    // v1 EMA-normalized expectations are gone: the accumulators are RAW.
+    // Row 1: e = 0 → all OFI 0 (exact — nothing accumulated).
     let r = rows[0];
     assert_eq!(
         (r.ofi_10, r.ofi_50, r.ofi_250, r.ofi_1000),
         (0.0, 0.0, 0.0, 0.0)
     );
 
-    // Row 2: bid INCREASE → e = −5 (pinned sign convention), dt = 5 ms.
-    // Semantics: acc = acc·decay(Δt, τ) + e — decay shrinks the PRIOR
-    // accumulator (here 0), the fresh event enters undecayed → identical
-    // value in all windows: −5 / ema_rows_12 (≈ −0.4999997).
+    // Row 2: bid BUILD → e = +5 (v2 pinned sign — v1 expected −5 here),
+    // dt = 5 ms, V = 0 → the volume factor is exp(0) = 1 and the prior
+    // accumulator is 0, so every window holds exactly +5 (raw units, no
+    // normalization).
     let r = rows[1];
-    let decay = |dt: f64, tau: f64| (-dt / tau).exp();
-    let e1 = -5.0;
-    for (got, tau) in [
-        (r.ofi_10, 10.0),
-        (r.ofi_50, 50.0),
-        (r.ofi_250, 250.0),
-        (r.ofi_1000, 1000.0),
-    ] {
-        let want = e1 / ema_rows_12;
-        assert!(
-            (got - want).abs() < 1e-9,
-            "ofi τ={tau}: got {got}, want {want}"
-        );
-    }
+    assert_eq!(
+        (r.ofi_10, r.ofi_50, r.ofi_250, r.ofi_1000),
+        (5.0, 5.0, 5.0, 5.0),
+        "raw OFI: bid build is +5 in every window"
+    );
 
-    // Row 3: ask DECREASE (qty 10→6 removes depth) → e = −4, dt = 0 →
-    // pure accumulation, identical in all windows.
+    // Row 3: ask DEPLETE (qty 10→6 removes depth — buy-side pressure) →
+    // e = +4, dt = 0, V = 0 → pure accumulation.
     let r = rows[2];
-    let e2 = (15.0 - 10.0) - (15.0 - 6.0);
-    assert_eq!(e2, -4.0);
-    for got in [r.ofi_10, r.ofi_50, r.ofi_250, r.ofi_1000] {
-        let want = (e1 + e2) / ema_rows_12;
-        assert!((got - want).abs() < 1e-9, "dt=0 accumulates equally: {got}");
-    }
+    assert_eq!(
+        (r.ofi_10, r.ofi_50, r.ofi_250, r.ofi_1000),
+        (9.0, 9.0, 9.0, 9.0),
+        "raw OFI: ask deplete adds +4 in every window"
+    );
 
-    // Row 4: bid DECREASE (15→3 while ask 6) → e = (15−6) − (3−6) = +12,
-    // dt = 25 → independent per-window recomputation of the decayed sum.
+    // Row 4: bid DEPLETE (15→3 while ask 6) → e = (3−15) − (6−6) = −12
+    // (v2 pinned sign: bid deplete is SELL pressure, negative — the v1
+    // test expected +12 here), dt = 25 ms, V = 600 lots → independent
+    // per-window recomputation of BOTH decay components.
     let r = rows[3];
-    let e3 = (15.0 - 6.0) - (3.0 - 6.0);
-    assert_eq!(e3, 12.0);
-    for (got, tau) in [
-        (r.ofi_10, 10.0),
-        (r.ofi_50, 50.0),
-        (r.ofi_250, 250.0),
-        (r.ofi_1000, 1000.0),
+    assert_eq!(rows.len(), 4);
+    let e3 = -12.0;
+    let v = 600.0; // two 300-lot prints since the previous emitted row
+    for (got, (tau, half_lots)) in [
+        (r.ofi_10, (10.0_f64, cfg.ofi_volume_half_life_lots[0])),
+        (r.ofi_50, (50.0_f64, cfg.ofi_volume_half_life_lots[1])),
+        (r.ofi_250, (250.0_f64, cfg.ofi_volume_half_life_lots[2])),
+        (r.ofi_1000, (1000.0_f64, cfg.ofi_volume_half_life_lots[3])),
     ] {
-        let want = ((e1 + e2) * decay(25.0, tau) + e3) / ema_row_3;
+        let time_factor = (-25.0 / tau).exp();
+        let vol_factor = (-LN_2 * v / half_lots).exp();
+        let want = 9.0 * time_factor * vol_factor + e3;
         assert!(
             (got - want).abs() < 1e-9,
-            "ofi τ={tau} row 4: got {got}, want {want}"
+            "ofi τ={tau} H={half_lots}: got {got}, want {want}"
         );
     }
 
-    // Distinct windows must decay differently (the pre-history sum is
-    // negative, so stronger decay in the short window keeps MORE of the
-    // positive +12 → ofi_10 is the largest).
-    assert!(rows[3].ofi_10 > rows[3].ofi_50);
-    assert!(rows[3].ofi_50 > rows[3].ofi_250);
-    assert!(rows[3].ofi_250 > rows[3].ofi_1000);
+    // Distinct windows must decay differently: the pre-history (+9) is
+    // positive and the fresh event negative, so the FASTEST-decaying
+    // window (10 ms time / smallest volume half-life) keeps the LEAST of
+    // the positive history → ofi_10 is the smallest, ofi_1000 the largest.
+    assert!(
+        rows[3].ofi_10 < rows[3].ofi_50,
+        "{} < {}",
+        rows[3].ofi_10,
+        rows[3].ofi_50
+    );
+    assert!(rows[3].ofi_50 < rows[3].ofi_250);
+    assert!(rows[3].ofi_250 < rows[3].ofi_1000);
+
+    // The two prints also surfaced in the unchanged trade-rate slot.
+    assert_eq!(rows[3].trade_rate, 2.0, "trade_rate slot unchanged");
 }
 
-/// Gate 2: imbalance bounds `[−1, 1]` and symmetry (equal sides → 0).
+/// Gate 1b (v2, the rework contract): a BUY aggressor trading at the
+/// level consumes the best-ask queue → the next book event depletes the
+/// ask → OFI > 0 in every window; a SELL aggressor consuming the best bid
+/// → bid deplete → the fresh event pushes OFI DOWN (negative e), visible
+/// in the fast window while the slow window still holds the earlier buy.
+#[test]
+fn ofi_buy_aggressor_at_level_is_positive() {
+    let events = [
+        delta(
+            1000,
+            1,
+            &[set(Side::Bid, MID, 10), set(Side::Ask, MID + TICK, 10)],
+        ),
+        // Buy aggressor lifts the ask at t=1010 (the tape print precedes
+        // the book update that reflects the consumed queue).
+        trade(1010, MID + TICK, 4, Some(Aggressor::Buy)),
+        // t=1020: the ask queue 10→6 (4 lots consumed) → e = +4 → the
+        // seed accumulator is 0, so every window holds exactly +4 > 0.
+        delta(1020, 2, &[set(Side::Ask, MID + TICK, 6)]),
+        // Sell aggressor hits the bid at t=1030.
+        trade(1030, MID, 3, Some(Aggressor::Sell)),
+        // t=1040: the bid queue 10→7 → e = −3; dt = 20, V = 3.
+        delta(1040, 3, &[set(Side::Bid, MID, 7)]),
+    ];
+    let rows = run(&events);
+    assert_eq!(rows.len(), 3, "one row per book event");
+    let cfg = cfg();
+
+    // BUY aggressor at the level → OFI > 0 in EVERY window (exactly +4:
+    // the prior accumulator is 0, so the decay factors drop out).
+    let r = rows[1];
+    assert_eq!(
+        (r.ofi_10, r.ofi_50, r.ofi_250, r.ofi_1000),
+        (4.0, 4.0, 4.0, 4.0),
+        "buy aggressor at the level → OFI > 0 (v2 contract)"
+    );
+
+    // SELL aggressor: e = −3 enters with the exact two-component decay of
+    // the prior +4 (dt = 20 ms since the 1020 row, V = 3 lots since it).
+    let r = rows[2];
+    for (got, (tau, half_lots)) in [
+        (r.ofi_10, (10.0_f64, cfg.ofi_volume_half_life_lots[0])),
+        (r.ofi_50, (50.0_f64, cfg.ofi_volume_half_life_lots[1])),
+        (r.ofi_250, (250.0_f64, cfg.ofi_volume_half_life_lots[2])),
+        (r.ofi_1000, (1000.0_f64, cfg.ofi_volume_half_life_lots[3])),
+    ] {
+        let want = 4.0 * (-20.0 / tau).exp() * (-LN_2 * 3.0 / half_lots).exp() - 3.0;
+        assert!(
+            (got - want).abs() < 1e-9,
+            "sell aggressor τ={tau}: got {got}, want {want}"
+        );
+    }
+    // The fast window forgets the earlier buy quickly → the fresh SELL
+    // dominates (OFI < 0); the slow window still holds buy memory (OFI > 0).
+    assert!(
+        r.ofi_10 < 0.0,
+        "fast window: fresh sell pressure dominates ({})",
+        r.ofi_10
+    );
+    assert!(
+        r.ofi_1000 > 0.0,
+        "slow window: earlier buy pressure still alive ({})",
+        r.ofi_1000
+    );
+}
+
+/// Gate 1c (v2): the OFI volume decay is CONTINUOUS in volume — an
+/// accumulator halves after exactly HALF its volume half-life of tape
+/// (exp(−ln2·V/H) with V = H → 0.5), unlike the CVD's milestone decay.
+/// Time decay is pinned to 1 by keeping dt = 0 (same-millisecond events).
+#[test]
+fn ofi_volume_decay_halves_at_half_life_lots() {
+    let cfg = FeatureConfig {
+        // 24 h time constants → the time factor at dt = 0 is exactly 1 and
+        // stays ≈ 1 across same-ms events; per-window volume half-lives
+        // chosen so one probe hits V = H exactly and another spans the
+        // per-window differences.
+        ofi_half_life_ms: Some(86_400_000),
+        ofi_volume_half_life_lots: [500.0, 1000.0, 2000.0, 4000.0],
+        ..FeatureConfig::default()
+    };
+    let mut ex = FeatureExtractor::new();
+    let mut scratch = Vec::new();
+    let mut rows: Vec<FeatureRow> = Vec::new();
+
+    // t=0: seed 10/10 → e = 0; then bid build e = +8 at the same ms →
+    // every accumulator = 8 (dt = 0, V = 0).
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &delta(
+            0,
+            1,
+            &[set(Side::Bid, MID, 10), set(Side::Ask, MID + TICK, 10)],
+        )
+    );
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &delta(0, 2, &[set(Side::Bid, MID, 18)])
+    );
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (rows[1].ofi_10, rows[1].ofi_1000),
+        (8.0, 8.0),
+        "seed accumulation, no decay yet"
+    );
+
+    // 1000 lots of tape at the same ms (V = 1000), then a no-op book event
+    // (set the level to its current value → e = 0, dt = 0) to observe the
+    // decayed accumulator: factor = exp(−ln2·V/H_w) per window.
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &trade(0, MID, 600, Some(Aggressor::Buy))
+    );
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &trade(0, MID, 400, Some(Aggressor::Sell))
+    );
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &delta(0, 3, &[set(Side::Bid, MID, 18)])
+    );
+    assert_eq!(rows.len(), 3);
+    for (got, half_lots) in [
+        (rows[2].ofi_10, 500.0),
+        (rows[2].ofi_50, 1000.0),
+        (rows[2].ofi_250, 2000.0),
+        (rows[2].ofi_1000, 4000.0),
+    ] {
+        let want = 8.0 * (-LN_2 * 1000.0 / half_lots).exp();
+        assert!(
+            (got - want).abs() < 1e-12,
+            "V=1000 H={half_lots}: got {got}, want {want}"
+        );
+    }
+    // V = H = 1000 on the 50 ms window → EXACTLY half.
+    assert!((rows[2].ofi_50 - 4.0).abs() < 1e-12, "V = H halves exactly");
+
+    // The volume clock resets per emitted row: the next no-op row (no
+    // trades since) keeps the accumulators at their current value.
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &delta(0, 4, &[set(Side::Ask, MID + TICK, 10)])
+    );
+    assert_eq!(rows.len(), 4);
+    assert!(
+        (rows[3].ofi_50 - rows[2].ofi_50).abs() < 1e-12,
+        "V consumed by the previous row — no further volume decay"
+    );
+}
+
+/// Gate 2 (v2): CVD — buys lift it, sells lower it, and the volume
+/// milestone decay halves it at exactly `cvd_decay_lots` lots of tape;
+/// a single oversized print fires multiple milestones (0.5^k) and
+/// unmarked trades drive milestones without a direction.
+#[test]
+fn cvd_known_answer() {
+    let cfg = FeatureConfig {
+        cvd_decay_lots: 100, // milestone N = 100 lots
+        ..FeatureConfig::default()
+    };
+    let events = [
+        delta(
+            1000,
+            1,
+            &[set(Side::Bid, MID, 10), set(Side::Ask, MID + TICK, 10)],
+        ),
+        // Buys lift CVD: +60 (no milestone yet: 60 < 100), then +40 → the
+        // accumulator touches exactly N = 100 → ONE milestone fires →
+        // CVD = 100 · 0.5 = 50. The next book event emits it.
+        trade(1010, MID + TICK, 60, Some(Aggressor::Buy)),
+        trade(1015, MID + TICK, 40, Some(Aggressor::Buy)),
+        delta(1020, 2, &[]),
+        // Sells lower CVD: −30 (30 lots of milestone credit, no decay).
+        trade(1030, MID, 30, Some(Aggressor::Sell)),
+        delta(1040, 3, &[]),
+        // One oversized print: +250 → CVD = 20 + 250 = 270 before decay;
+        // milestone credit 30 + 250 = 280 → floor(280/100) = 2 milestones
+        // → ×0.25 → CVD = 67.5, credit 80.
+        trade(1050, MID + TICK, 250, Some(Aggressor::Buy)),
+        delta(1060, 4, &[]),
+        // Unmarked trade: NO direction (CVD unchanged by the add) but its
+        // 500 lots still drive milestones: credit 80 + 500 = 580 →
+        // 5 milestones → ×0.5^5 → CVD = 67.5 / 32 = 2.109375.
+        trade(1070, MID, 500, None),
+        delta(1080, 5, &[]),
+    ];
+    let rows = run_with(&cfg, &events);
+    assert_eq!(rows.len(), 5, "one row per book event");
+
+    assert_eq!(rows[0].cvd, 0.0, "no trades yet");
+    assert_eq!(
+        rows[1].cvd, 50.0,
+        "buys lift CVD to exactly N lots → milestone halves it"
+    );
+    assert_eq!(rows[2].cvd, 20.0, "sells lower CVD");
+    assert_eq!(
+        rows[3].cvd, 67.5,
+        "a 250-lot print through 80-lot credit fires TWO milestones (×0.25)"
+    );
+    assert_eq!(
+        rows[4].cvd, 2.109375,
+        "unmarked volume drives milestones without a direction (×0.5^5)"
+    );
+}
+
+/// Gate 2b (v2): the imbalance slot keeps its v1 semantics
+/// (`imbalance_l1` in [−1, 1], symmetric book → 0) — the v1 `imbalance_l3`
+/// slot is replaced by `cvd`, which is 0 on a book-only stream.
 #[test]
 fn imbalance_bounds_and_symmetry() {
-    // Symmetric book: both imbalances exactly 0.
+    // Symmetric book: imbalance exactly 0, cvd 0 (no trades).
     let rows = run(&[delta(
         1000,
         1,
@@ -247,12 +481,12 @@ fn imbalance_bounds_and_symmetry() {
     )]);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].imbalance_l1, 0.0, "symmetric L1 → 0");
-    assert_eq!(rows[0].imbalance_l3, 0.0, "symmetric L3 → 0");
+    assert_eq!(rows[0].cvd, 0.0, "book-only stream → cvd 0");
 
     // One-side heavy: bid-heavy → positive, ask-heavy → negative; the
-    // sweep runs the full qty range on both sides. With both sides always
-    // present (a row requires a two-sided book) |imbalance| stays < 1 but
-    // reaches the 1-qty extremes: ±499/501 ≈ ±0.996.
+    // sweep runs the full qty range. With both sides always present (a row
+    // requires a two-sided book) |imbalance| stays < 1 but reaches the
+    // 1-qty extremes: ±499/501 ≈ ±0.996.
     let mut events = Vec::new();
     let mut t = 2000;
     let mut seq = 10;
@@ -273,8 +507,8 @@ fn imbalance_bounds_and_symmetry() {
     let rows = run(&events);
     assert_eq!(rows.len(), 500);
     for r in &rows {
-        min_seen = min_seen.min(r.imbalance_l1.min(r.imbalance_l3));
-        max_seen = max_seen.max(r.imbalance_l1.max(r.imbalance_l3));
+        min_seen = min_seen.min(r.imbalance_l1);
+        max_seen = max_seen.max(r.imbalance_l1);
     }
     assert!(min_seen >= -1.0 && max_seen <= 1.0, "bounds respected");
     assert!(min_seen < -0.9, "ask-heavy extreme reached: {min_seen}");
@@ -290,7 +524,8 @@ fn imbalance_bounds_and_symmetry() {
 
 /// Gate 3: the purge formula — an intentionally-leaky training row
 /// (label window reaching into the test window) IS excluded; a row
-/// exactly `embargo + horizon` away IS included.
+/// exactly `embargo + horizon` away IS included. (Unchanged by the v2
+/// feature rework — the slot contract does not touch fold construction.)
 #[test]
 fn label_purge_excludes_future_leakage() {
     // Rows every 50 ms: ts_i = 50·i, i = 0..40.
@@ -361,214 +596,11 @@ fn label_purge_excludes_future_leakage() {
     assert_eq!(labeled[6].ts_ms, 600);
 }
 
-/// N3.1 (part 1): under constant flow the qty-EMA converges to the
-/// constant — the normalized OFI equals `accumulator / constant_qty`
-/// exactly at convergence (30 half-lives) and matches the independent
-/// recomputation of the pinned update rule at every probe, including the
-/// 1× half-life midpoint.
-#[test]
-fn ofi_qty_ema_converges_to_constant_flow() {
-    let cfg = FeatureConfig {
-        // OFI numerator half-life 24 h so the injected flow stays alive
-        // across the 150-minute run (per-step decay ≈ 0.99952); all
-        // windows share τ. The qty-EMA half-life stays the default
-        // 300_000 ms = 5 min.
-        ofi_half_life_ms: Some(86_400_000),
-        ..FeatureConfig::default()
-    };
-    let mut ex = FeatureExtractor::new();
-    let mut scratch = Vec::new();
-    let mut rows: Vec<FeatureRow> = Vec::new();
-
-    // t=0: seed 100/100 → EMA seeds at obs = 100; e = 0.
-    feed!(
-        ex,
-        cfg,
-        scratch,
-        rows,
-        &delta(
-            0,
-            1,
-            &[set(Side::Bid, MID, 100), set(Side::Ask, MID + TICK, 100)],
-        )
-    );
-    // t=0: bid 100→90 → e = (100−100) − (90−100) = +10; Δt = 0 → the EMA
-    // has not moved yet: normalized OFI = 10 / 100 = 0.1 exactly.
-    feed!(
-        ex,
-        cfg,
-        scratch,
-        rows,
-        &delta(0, 2, &[set(Side::Bid, MID, 90)])
-    );
-    assert_eq!(rows.len(), 2);
-    assert!((rows[1].ofi_1000 - 0.1).abs() < 1e-12);
-
-    // Constant flow: 90/100 stays put, one event per minute for 150 min
-    // (30 EMA half-lives); obs = (90+100)/2 = 95 → the EMA must converge
-    // 100 → 95 while e = 0 keeps the numerator on its slow decay.
-    // Independent recomputation, mirroring the pinned update rule:
-    // acc ← acc·exp(−Δt/τ_ofi) + e; ema ← ema + (obs − ema)·(1 − exp(−Δt/τ_ema)).
-    let tau_ofi = 86_400_000.0 / LN_2;
-    let tau_ema = 300_000.0 / LN_2;
-    let decay = |dt: f64, tau: f64| (-dt / tau).exp();
-    let mut acc = 10.0_f64;
-    let mut ema = 100.0_f64;
-    for k in 1..=150_i64 {
-        feed!(
-            ex,
-            cfg,
-            scratch,
-            rows,
-            &delta(
-                60_000 * k,
-                100 + k as u64,
-                &[set(Side::Bid, MID, 90), set(Side::Ask, MID + TICK, 100)],
-            )
-        );
-        acc *= decay(60_000.0, tau_ofi); // e = 0
-        ema += (95.0 - ema) * (1.0 - decay(60_000.0, tau_ema));
-        let ofi = rows.last().expect("one row per book event").ofi_1000;
-        assert!(
-            (ofi - acc / ema).abs() < 1e-9,
-            "k={k}: extractor {ofi} vs recomputed {} (ema {ema})",
-            acc / ema
-        );
-        if k == 5 {
-            // 1× half-life: the EMA has covered half the 100→95 gap
-            // (→ 97.5) — the normalized OFI must reflect exactly that.
-            assert!((ema - 97.5).abs() < 1e-9, "half-way EMA {ema}");
-            assert!((ofi - acc / 97.5).abs() < 1e-9);
-        }
-    }
-    // Exact at convergence: residual gap 5·2^−30 ≈ 4.7e-9 qty units is
-    // invisible at OFI scale → normalized OFI = acc / 95 (the constant).
-    let ofi_end = rows.last().expect("rows exist").ofi_1000;
-    assert!(
-        (ofi_end - acc / 95.0).abs() < 1e-9,
-        "converged: {ofi_end} vs {}",
-        acc / 95.0
-    );
-}
-
-/// N3.1 (part 2): a liquidity burst that DOUBLES the best levels injects
-/// flow once (e = +40) and then keeps e = 0 — the normalized OFI must
-/// DECAY back toward `acc / doubled_qty` over the qty-EMA half-life as
-/// the denominator adapts 100 → 160. Direction + rough magnitude at 1×
-/// half-life; exact vs the independent recomputation at every probe and
-/// exact at convergence.
-#[test]
-fn ofi_qty_ema_burst_doubles_levels_normalized_ofi_decays_over_half_life() {
-    let cfg = FeatureConfig {
-        // OFI numerator half-life 1 h so the burst flow stays alive
-        // across the 30-minute observation (all windows share τ).
-        ofi_half_life_ms: Some(3_600_000),
-        ..FeatureConfig::default() // qty-EMA half-life 300_000 ms
-    };
-    let mut ex = FeatureExtractor::new();
-    let mut scratch = Vec::new();
-    let mut rows: Vec<FeatureRow> = Vec::new();
-
-    // t=0: seed 100/100 → EMA = 100.
-    feed!(
-        ex,
-        cfg,
-        scratch,
-        rows,
-        &delta(
-            0,
-            1,
-            &[set(Side::Bid, MID, 100), set(Side::Ask, MID + TICK, 100)],
-        )
-    );
-    // t=0: bid 100→60 → e = +40; normalized = 40/100 = 0.4 (Δt = 0).
-    feed!(
-        ex,
-        cfg,
-        scratch,
-        rows,
-        &delta(0, 2, &[set(Side::Bid, MID, 60)])
-    );
-    assert!((rows[1].ofi_1000 - 0.4).abs() < 1e-12);
-    // t=0: BURST — both best levels double (60→120, 100→200): e =
-    // (60−100) − (120−200) = +40 → acc = 80; obs = 160. Δt = 0 → the
-    // denominator has not adapted yet: normalized = 80/100 = 0.8 in
-    // every window.
-    feed!(
-        ex,
-        cfg,
-        scratch,
-        rows,
-        &delta(
-            0,
-            3,
-            &[set(Side::Bid, MID, 120), set(Side::Ask, MID + TICK, 200)],
-        )
-    );
-    assert!((rows[2].ofi_1000 - 0.8).abs() < 1e-12);
-    let ofi_burst = rows[2].ofi_1000;
-
-    // Decay-back phase: one event per EMA half-life (300 000 ms), book
-    // unchanged → e = 0; the denominator halves its 100→160 gap every
-    // step (obs = 160, half-life 300_000 ms).
-    let tau_ofi = 3_600_000.0 / LN_2;
-    let tau_ema = 300_000.0 / LN_2;
-    let decay = |dt: f64, tau: f64| (-dt / tau).exp();
-    let mut acc = 80.0_f64;
-    let mut ema = 100.0_f64;
-    for k in 1..=30_i64 {
-        feed!(
-            ex,
-            cfg,
-            scratch,
-            rows,
-            &delta(
-                300_000 * k,
-                100 + k as u64,
-                &[set(Side::Bid, MID, 120), set(Side::Ask, MID + TICK, 200)],
-            )
-        );
-        acc *= decay(300_000.0, tau_ofi); // e = 0
-        ema += (160.0 - ema) * (1.0 - decay(300_000.0, tau_ema));
-        let ofi = rows.last().expect("one row per book event").ofi_1000;
-        assert!(
-            (ofi - acc / ema).abs() < 1e-9,
-            "k={k}: extractor {ofi} vs recomputed {} (ema {ema})",
-            acc / ema
-        );
-        if k == 1 {
-            // Direction: normalized OFI decays back toward acc/160.
-            assert!(ofi < ofi_burst, "must decay: {ofi} vs {ofi_burst}");
-            // Rough magnitude at 1× half-life: numerator still ≈ intact
-            // (decay exp(−ln2/12) ≈ 0.944) while the denominator covered
-            // half its gap (100 → 130): analytically 80·0.9439/130 ≈
-            // 0.5809 — a ~27% drop, not yet the floor.
-            assert!(
-                ofi > 0.52 && ofi < 0.64,
-                "1×half-life magnitude out of band: {ofi}"
-            );
-        }
-    }
-    // Exact at convergence (30 half-lives): ema → 160 (residual 4e-10),
-    // so the normalized OFI sits at acc / 160 with the accumulated
-    // numerator decay — analytically ≈ 0.0884.
-    let ofi_end = rows.last().expect("rows exist").ofi_1000;
-    assert!(
-        (ofi_end - acc / 160.0).abs() < 1e-6,
-        "converged: {ofi_end} vs {}",
-        acc / 160.0
-    );
-    assert!(
-        ofi_end < 0.12,
-        "decayed well below the burst peak: {ofi_end}"
-    );
-}
-
 /// N3.2: a Gap invalidates the book — no rows while invalid, plain deltas
-/// are suppressed (counted, book frozen), trades still track; the next
-/// snapshot-bearing event (Replace via BookLarge, or the synthetic inline
-/// Incremental) restores validity and rows resume; `rows_emitted` totals
-/// stay consistent.
+/// are suppressed (counted, book frozen), trade-driven state (rate, CVD,
+/// toxicity pending) still tracks; the next snapshot-bearing event
+/// (Replace via BookLarge, or the synthetic inline Incremental) restores
+/// validity and rows resume; `rows_emitted` totals stay consistent.
 #[test]
 fn gap_invalidates_book_until_snapshot_restores() {
     let cfg = cfg();
@@ -639,8 +671,17 @@ fn gap_invalidates_book_until_snapshot_restores() {
     assert_eq!(ex.rows_emitted(), 3);
 
     // Trades are self-contained observations: still tracked while the
-    // book is invalid (they surface in the next emitted row's rate).
-    feed!(ex, cfg, scratch, rows, &trade(1060));
+    // book is invalid — the trade rate AND the CVD surface in the next
+    // emitted row; the marked trade's toxicity mark-out stays pending
+    // (no mid exists yet).
+    feed!(
+        ex,
+        cfg,
+        scratch,
+        rows,
+        &trade(1060, MID, 5, Some(Aggressor::Buy))
+    );
+    assert_eq!(ex.toxicity_markout(), None, "no mid yet — mark-out pending");
 
     // Restore via a full Replace snapshot (the real-venue contract after
     // a gap): clears + applies + emits like any snapshot.
@@ -662,6 +703,10 @@ fn gap_invalidates_book_until_snapshot_restores() {
     assert_eq!(
         rows[3].trade_rate, 1.0,
         "the trade seen during invalidity was tracked"
+    );
+    assert_eq!(
+        rows[3].cvd, 5.0,
+        "the marked trade during invalidity lifted CVD (no milestone at 5 lots)"
     );
     assert_eq!(
         ex.book().best_bid_qty().map(|q| q.raw()),
@@ -724,6 +769,10 @@ fn gap_invalidates_book_until_snapshot_restores() {
             .all(|r| r.ts_ms != 1040 && r.ts_ms != 1050 && r.ts_ms != 1100),
         "no rows from suppressed events"
     );
+    // The 1060 trade's mark-out horizon (1160) never arrives in this
+    // stream — it stays pending; no sample was finalized.
+    assert_eq!(ex.toxicity_markout_samples(), 0);
+    assert_eq!(ex.toxicity_markout(), None);
 }
 
 /// N3.3: the linear two-pointer scan must produce IDENTICAL labels to the

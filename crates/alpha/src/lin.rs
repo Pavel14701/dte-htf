@@ -24,10 +24,14 @@
 //! total, deterministic and effectively zeroes that direction (a
 //! Tikhonov-style fallback), instead of panicking or returning NaN.
 //!
-//! **Model families:** [`ModelKind`] spans Ridge (closed form), ElasticNet
-//! (coordinate descent), Huber (IRLS robust regression,
-//! [`RidgeModel::fit_huber`]) and Logistic (L2-regularized Newton–Raphson
-//! on binary targets, [`RidgeModel::fit_logistic`]). [`RidgeModel::predict`]
+//! **Model families:** [`ModelKind`] spans Ridge (closed form; LEGACY
+//! baseline kept for comparison — the directional gate it served did not
+//! survive the honest simulator), ElasticNet (coordinate descent), Huber
+//! (IRLS robust regression — **the rework base model**;
+//! [`RidgeModel::fit_huber`] plus the pinned-default convenience
+//! [`RidgeModel::fit_huber_default`]) and Logistic (L2-regularized
+//! Newton–Raphson on binary targets, [`RidgeModel::fit_logistic`]).
+//! [`RidgeModel::predict`]
 //! returns a **linear score for every kind** — for Logistic that score is
 //! the log-odds and the probability is `sigmoid(score)` applied at the
 //! call site, so the fraction-of-mid consumers are untouched. [`sigmoid`]
@@ -42,6 +46,13 @@
 /// `0/0` (NaN) or diverge; the floor keeps every IRLS sweep total and
 /// deterministic (proved by `huber_degenerate_zero_residuals_delta_floor`).
 pub const HUBER_DELTA_FLOOR: f64 = 1e-4;
+/// **Rework-base design default** — IRLS sweep budget of
+/// [`RidgeModel::fit_huber_default`] (the rework gate's Huber fit).
+pub const HUBER_DEFAULT_SWEEPS: usize = 25;
+/// **Rework-base design default** — convergence tolerance (‖Δw‖₂ between
+/// sweeps) of [`RidgeModel::fit_huber_default`].
+pub const HUBER_DEFAULT_TOL: f64 = 1e-9;
+
 /// Consistency factor `1/Φ⁻¹(0.75)`: `1.4826 × MAD ≈ σ` for Gaussian
 /// residuals, making the derived Huber threshold scale-equivariant.
 const HUBER_MAD_TO_SIGMA: f64 = 1.4826;
@@ -255,6 +266,12 @@ impl RidgeModel {
     /// (Ridge). `predict` is the ordinary linear score; the fitted δ is
     /// carried in [`ModelKind::Huber`] and round-trips through JSON.
     ///
+    /// **Huber is the rework base model** (the only positive post-fix
+    /// pool in the honest-simulator gate); Ridge
+    /// ([`RidgeModel::fit_ridge`]) is a legacy baseline kept for
+    /// comparison. Callers wanting the pinned rework defaults use
+    /// [`RidgeModel::fit_huber_default`].
+    ///
     /// * `delta = None` (recommended) derives δ from the data:
     ///   `max(1.4826·MAD(residuals of the initial Ridge fit),
     ///   [`HUBER_DELTA_FLOOR`])`. The `1e-4` floor is a **contract
@@ -361,6 +378,33 @@ impl RidgeModel {
             col_std,
             kind: ModelKind::Huber { delta },
         }
+    }
+
+    /// Fit Huber with the **rework-base defaults** — the one-arg-simple
+    /// form the rework gate uses:
+    ///
+    /// * δ auto-derived from the initial Ridge residuals:
+    ///   `max(1.4826·MAD, [`HUBER_DELTA_FLOOR`])` (the `delta = None`
+    ///   path of [`RidgeModel::fit_huber`]),
+    /// * [`HUBER_DEFAULT_SWEEPS`] = 25 IRLS sweeps (hard cap),
+    /// * [`HUBER_DEFAULT_TOL`] = 1e-9 convergence tolerance.
+    ///
+    /// Huber is the **rework base model** (the only positive post-fix
+    /// pool in the honest-simulator gate); Ridge is a legacy baseline kept
+    /// for comparison. Deterministic and single-threaded like `fit_huber`;
+    /// panics under the same shape contract.
+    #[must_use]
+    pub fn fit_huber_default(x: &[f64], y: &[f64], n: usize, p: usize, lambda: f64) -> RidgeModel {
+        Self::fit_huber(
+            x,
+            y,
+            n,
+            p,
+            lambda,
+            None,
+            HUBER_DEFAULT_SWEEPS,
+            HUBER_DEFAULT_TOL,
+        )
     }
 
     /// Fit L2-regularized logistic regression by Newton–Raphson on binary
