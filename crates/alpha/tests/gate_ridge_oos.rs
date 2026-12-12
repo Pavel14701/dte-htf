@@ -2,7 +2,7 @@
 //! honest simulator, Sharpe OOS **after fees**.
 //!
 //! Pipeline per symbol (wire contract D4: one stream = one symbol):
-//! real archive (data/live/sym1..3) → features (alpha) → purged
+//! real archive (data/frozen_v07/sym1..3) → features (alpha) → purged
 //! walk-forward folds → per-fold Ridge models → the SAME archive through
 //! the backtester with a signal-quoter that only quotes inside OOS test
 //! windows → per-second PnL series. The per-symbol series are pooled
@@ -14,7 +14,7 @@
 //! after fees → STOP, do not proceed.
 //!
 //! ```sh
-//! DTE_ARCHIVE_DIR=<data/live abs path> cargo test -p dte-alpha \
+//! DTE_ARCHIVE_DIR=<data/frozen_v07 abs path> cargo test -p dte-alpha \
 //!   --test gate_ridge_oos -- --ignored --release --nocapture
 //! ```
 //!
@@ -25,6 +25,43 @@
 //! harness to compare per-fold **Huber** M-estimator fits against the
 //! committed Ridge fits on a max-drawdown gate (PRINTED verdict, never
 //! asserted).
+//!
+//! # REWORK CAMPAIGN CONTRACT (Workstream 2, 2026-12-12) — measure-and-print
+//!
+//! The directional edge did NOT survive the honest simulator (v4 FAIL,
+//! pooled −1.546); the campaign rebuilds the feature stack (WS1:
+//! FeatureRow v2 — raw volume-decayed OFI, CVD slot, no EMA) and measures
+//! a queue/toxicity-based approach (WS2, this file). Two campaign rules
+//! bind this harness:
+//!
+//! 1. **POSITION-NEUTRAL CAPTURE SHARPE is the primary metric.** The SIM
+//!    HONESTY decomposition showed a trending window lets ANY
+//!    inventory-taking strategy ride trend drift into a raw Sharpe that
+//!    is not skill (sym1: +22.98 USD PnL vs +24.44 USD drift on a
+//!    terminal short — trend-dominated). Every Sharpe print in this file
+//!    therefore carries a CAPTURE Sharpe next to it:
+//!    `capture_t = Δequity_t − position_{t−1}·Δmid_t` (see
+//!    [`capture_series`]). capture ≪ raw ⇒ the run was riding the trend.
+//! 2. **Controls are env-pinned per campaign, not hard-coded.** The
+//!    committed post-fix control numbers (597 fills / −1.546 Sharpe) died
+//!    when WS1 landed FeatureRow v2 — exactly as the contract expects.
+//!    The pinned control asserts read the CURRENT-campaign control from
+//!    `DTE_CONTROL_JSON` (flat JSON: `{"fills":581,"sharpe":-0.574}`,
+//!    keys `fills` = pooled α2 fill records, `sharpe` = pooled α2 Sharpe
+//!    at 3-dp print precision). When the env var is absent the pin is
+//!    SKIPPED with a loud print — measure-and-print mode: measure, print,
+//!    re-pin per campaign via the env var.
+//!
+//! CURRENT (FeatureRow v2) campaign pin, measured 2026-12-12 on
+//! `data/frozen_v07` (set alongside the archive dir):
+//!
+//! ```sh
+//! DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+//!   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
+//!   cargo test --release -j 2 --test gate_ridge_oos -- --ignored --nocapture
+//! ```
+//! (run from the workspace root; NEVER `data/live` — a recorder is
+//! writing to it, the gate reads the FROZEN snapshot `data/frozen_v07`).
 
 use dte_alpha::extract_archive::extract_archive;
 use dte_alpha::features::{label_rows, FeatureConfig, FeatureExtractor, FeatureRow};
@@ -37,6 +74,7 @@ use dte_alpha::validation::{
 use dte_backtester::{Action, SimConfig, SimEvent, Strategy};
 use dte_core::book::Side;
 use dte_core::events::SnapshotKind;
+use dte_core::fixed::PRICE_SCALE;
 use dte_pricing::p_fill;
 use dte_recfmt::WireEvent;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -102,6 +140,109 @@ const SYMBOLS: [(&str, i64); 3] = [("sym1", 1000), ("sym2", 100), ("sym3", 100)]
 /// `RidgeModel` type, only `kind` differs — identical linear `predict`).
 type FoldSpecs = Vec<(i64, i64, RidgeModel)>;
 
+// --- REWORK WS2: campaign control contract (env-pinned controls) -----------
+
+/// Per-campaign control numbers for the pinned harness-identity checks (see
+/// the file-header "REWORK CAMPAIGN CONTRACT"). The rework campaign
+/// rebuilds the feature stack, so every committed control number changes;
+/// a control is re-pinned per campaign via the `DTE_CONTROL_JSON` env var
+/// — a flat JSON object, currently
+/// `{"fills":581,"sharpe":-0.574}` (keys: `fills` = pooled α2 fill
+/// records, `sharpe` = pooled α2 Sharpe at 3-dp print precision). When the
+/// env var is absent the pin is SKIPPED with a loud print —
+/// measure-and-print mode: the harness measures and prints the numbers;
+/// the campaign lead re-pins them by exporting the env var.
+struct ControlPin {
+    fills: Option<f64>,
+    sharpe: Option<f64>,
+}
+
+/// Extract one numeric key from the flat control JSON — a hand parser (the
+/// workspace adds no dependencies; the documented format is a flat object
+/// of `"key": number` pairs, so a linear key scan + number scan is total).
+/// `None` on a missing/invalid key.
+fn control_json_num(src: &str, key: &str) -> Option<f64> {
+    let pat = format!("\"{key}\"");
+    let kpos = src.find(&pat)?;
+    let rest = &src[kpos + pat.len()..];
+    let colon = rest.find(':')?;
+    let rest = &rest[colon + 1..];
+    let start = rest.find(|c: char| c.is_ascii_digit() || c == '-' || c == '+')?;
+    let end = rest[start..]
+        .find(|c: char| !(c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E')))
+        .map_or(rest.len(), |i| start + i);
+    rest[start..end].trim().parse::<f64>().ok()
+}
+
+/// Read [`ControlPin`] from `DTE_CONTROL_JSON`; a loud measure-and-print
+/// notice when the variable is absent (or carries neither key).
+fn control_pin() -> ControlPin {
+    match std::env::var("DTE_CONTROL_JSON") {
+        Ok(src) => {
+            let pin = ControlPin {
+                fills: control_json_num(&src, "fills"),
+                sharpe: control_json_num(&src, "sharpe"),
+            };
+            if pin.fills.is_none() && pin.sharpe.is_none() {
+                println!(
+                    "CONTROL PIN NOT PARSEABLE (DTE_CONTROL_JSON={src:?}) — measure-and-print mode: control asserts SKIPPED"
+                );
+            }
+            pin
+        }
+        Err(_) => {
+            println!(
+                "CONTROL PIN NOT SET (DTE_CONTROL_JSON absent) — measure-and-print mode: the pooled α2 control asserts are SKIPPED; \
+                 re-pin per campaign with e.g. DTE_CONTROL_JSON='{{\"fills\":581,\"sharpe\":-0.574}}'"
+            );
+            ControlPin {
+                fills: None,
+                sharpe: None,
+            }
+        }
+    }
+}
+
+impl ControlPin {
+    /// Pin the pooled α2 fill records to `control.fills` (no-op when unset).
+    fn assert_fills(&self, actual: usize, what: &str) {
+        if let Some(f) = self.fills {
+            assert_eq!(
+                actual, f as usize,
+                "control [{what}]: pooled α2 fill records changed (pinned {f})"
+            );
+        }
+    }
+
+    /// Pin the pooled α2 Sharpe to `control.sharpe` at the 3-dp print
+    /// precision the committed asserts used (no-op when unset).
+    fn assert_sharpe(&self, actual: f64, what: &str) {
+        if let Some(s) = self.sharpe {
+            assert!(
+                (actual - s).abs() < 5e-4,
+                "control [{what}]: pooled α2 Sharpe {s} pinned, got {actual}"
+            );
+        }
+    }
+}
+
+// --- REWORK WS2: Toxic Flow Avoidance (TFA) v1 configuration constants -----
+
+/// TFA v1: rolling window size M — the mean of the LAST M own-fill mark-outs
+/// (signed by side) is the toxicity statistic. Full window required before a
+/// trigger (no partial-window means: early-run noise must not trip the
+/// overlay). Default 20.
+const TFA_MARKOUT_WINDOW: usize = 20;
+/// TFA v1: mark-out horizon Δ — the mid is sampled at
+/// `fill_ts + Δ` in sim time (the quoter sees book events; a due sample
+/// waits for the next event with a two-sided book, never fabricated).
+/// 100 ms per the rework spec (the strategy engine's P5 markout uses the
+/// 250 ms contract horizon; TFA v1 wants the faster toxicity read).
+const TFA_MARKOUT_HORIZON_MS: i64 = 100;
+/// TFA v1: cooldown (sim time) with no new placements after a toxic-window
+/// trigger. Default 2000 ms.
+const TFA_COOLDOWN_MS: i64 = 2000;
+
 /// Signal → quote geometry: fair = mid + alpha·signal·delta_raw; both
 /// quotes straddle fair at ±DELTA_TICKS. alpha = 0 reproduces the naive
 /// symmetric baseline exactly.
@@ -113,23 +254,72 @@ type FoldSpecs = Vec<(i64, i64, RidgeModel)>;
 /// (`position_cap_raw`) and the passive quote offset from the touch
 /// (`quote_offset_ticks`, 0 = join the touch). [`QuoterCfg::prod`] is the
 /// pinned production point of the `gate_ridge_oos_after_fees` gate.
+///
+/// # TFA v1 — Toxic Flow Avoidance (rework Workstream 2)
+///
+/// `tfa_markout_threshold = Some(t)` arms the quoter's OWN fill mark-out
+/// monitor (`None` = OFF — the default, and the only path the committed
+/// control gates exercise: the OFF path is bit-identical to the
+/// pre-TFA harness). When armed, after every own fill at `price_raw` the
+/// quoter samples the book mid at `fill_ts + tfa_markout_horizon_ms` sim
+/// time (PendingMarkout FIFO pattern, cf. `crates/strategy/src/engine.rs`
+/// — lightweight re-implementation in the quoter) and records the SIGNED
+/// mark-out `(mid_{t+Δ} − fill_price) · side_sign` into a rolling window
+/// of the last `tfa_markout_window` samples. The trigger is evaluated
+/// when a mark-out ARRIVES (edge — on the first book event at/after it):
+/// window FULL and mean < `tfa_markout_threshold` (negative = toxic: our
+/// fills are being picked off) ⇒ the quoter CANCELS all resting orders
+/// and enters a `tfa_cooldown_ms` (sim time) window with no new
+/// placements; latency stragglers (places materializing after the
+/// trigger) keep being cancelled on each book event during the cooldown.
+/// After the cooldown the quoter RESUMES quoting; the rolling window is
+/// STILL ACTIVE (not reset) — the next mark-out to arrive is evaluated
+/// against the retained history, so persistent toxicity re-triggers (a
+/// circuit breaker, not a one-way switch). The trigger is deliberately
+/// edge- not level-evaluated: no fills can happen while shut, so a level
+/// rule on the frozen window would chain cooldowns forever and "resume"
+/// would never happen.
+///
+/// This is the reviewer's "mark_out < 0 → cancel BEFORE fill" rule, v1
+/// markout-TRIGGERED (the cancel can only follow the first toxic fills —
+/// it protects the REST of the run). The full conjunct — trigger only when
+/// additionally P(Fill) > 0.8 so the cancel lands before the fill — is a
+/// CROSS-DAY follow-up: P(Fill) must be fitted on day 1 and applied to day
+/// 2 OOS (the same-archive P(Fill) model of `gate_pfill_calibration` would
+/// leak); documented here as the v2 design, deliberately not implemented
+/// in v1.
 #[derive(Clone)]
 struct QuoterCfg {
     alpha: f64,
     threshold_raw: f64,
     position_cap_raw: i64,
     quote_offset_ticks: f64,
+    /// TFA toxicity threshold on the rolling mean mark-out (price raw
+    /// units); `None` = TFA OFF (default — control-path identity).
+    tfa_markout_threshold: Option<f64>,
+    /// TFA rolling window size M (full window required to trigger).
+    tfa_markout_window: usize,
+    /// TFA mark-out horizon Δ in sim ms (mid sampled at fill_ts + Δ).
+    tfa_markout_horizon_ms: i64,
+    /// TFA cooldown duration in sim ms (no new placements).
+    tfa_cooldown_ms: i64,
 }
 
 impl QuoterCfg {
     /// Production config: trigger scale 100 raw, cap 0.02 coin, join the
     /// touch (offset 0) — bit-identical to the pre-sweep harness behavior.
+    /// TFA OFF (the committed control path; arm a clone for the A/B arm —
+    /// see [`gate_tfa_ab`]).
     fn prod(alpha: f64) -> Self {
         Self {
             alpha,
             threshold_raw: 100.0,
             position_cap_raw: POSITION_CAP_RAW,
             quote_offset_ticks: 0.0,
+            tfa_markout_threshold: None,
+            tfa_markout_window: TFA_MARKOUT_WINDOW,
+            tfa_markout_horizon_ms: TFA_MARKOUT_HORIZON_MS,
+            tfa_cooldown_ms: TFA_COOLDOWN_MS,
         }
     }
 }
@@ -155,6 +345,24 @@ struct SignalQuoter {
     /// Trailing book-touch level history for the depletion-rate feature
     /// (one sample per book event; see `record_touch_snapshot`).
     level_hist: VecDeque<TouchSample>,
+    // --- REWORK WS2: TFA v1 state (all of it dead when
+    // `cfg.tfa_markout_threshold` is None — the OFF path never touches it) ---
+    /// Own fills awaiting their +Δ mark-out sample (FIFO by due time —
+    /// the `crates/strategy/src/engine.rs` `PendingMarkout` pattern).
+    tfa_pending: VecDeque<TfaPendingMarkout>,
+    /// Rolling window of the last M own-fill mark-outs (signed by side).
+    tfa_window: VecDeque<f64>,
+    /// Cooldown end (sim ns) while a toxic window has the quoter shut;
+    /// `None` = quoting normally.
+    tfa_cooldown_until: Option<i64>,
+    /// Trigger ARMED by a mark-out arrival that left the full window
+    /// toxic; consumed by the next book-cadence gate call (which then
+    /// cancels + cools down). Edge flag — see the [`QuoterCfg`] TFA doc.
+    tfa_trigger: bool,
+    /// Position seen at the previous `on_event` — the own-fill detector:
+    /// the position delta across the inter-call boundary is exactly this
+    /// event's stream-apply fills (cancels/places never move position).
+    tfa_prev_position: Option<i64>,
 }
 
 /// Stage D (P6): one post-only placement logged at DECISION time (the
@@ -221,6 +429,20 @@ pub struct PlaceLog {
     pub gone: bool,
 }
 
+/// One own fill awaiting its mark-out measurement (TFA v1 — the
+/// `engine.rs::PendingMarkout` FIFO pattern, lightweight in the quoter).
+#[derive(Copy, Clone, Debug)]
+struct TfaPendingMarkout {
+    /// OUR resting order's price at the fill (post-only fills execute at
+    /// our limit — the sim only depletes orders at the trade price).
+    fill_price_raw: i64,
+    /// `+1.0` bought / `−1.0` sold — the mark-out sign convention of the
+    /// strategy engine (`markout = (mid_{t+Δ} − fill_price) · side_sign`).
+    side_sign: f64,
+    /// Sim time (ns) at which `mid_{t+Δ}` may be sampled.
+    due_ns: i64,
+}
+
 impl PlaceLog {
     /// P6 feature row (6 columns, plan stage D order):
     /// `[distance_ticks, q_ahead_proxy_raw/1000, size_raw/1000,
@@ -269,6 +491,16 @@ pub struct Tele {
     /// decision order. The simulator is single-threaded — the Mutex only
     /// bridges the `&mut dyn Strategy` borrow into the post-run readout.
     pub places_log: std::sync::Mutex<Vec<PlaceLog>>,
+    /// TFA v1: own-fill mark-outs recorded into the rolling window.
+    pub tfa_markouts: std::sync::atomic::AtomicI64,
+    /// TFA v1: cooldown ENTRIES (each trigger, fresh or chained
+    /// re-trigger after a cooldown, counts once).
+    pub tfa_cooldowns: std::sync::atomic::AtomicI64,
+    /// TFA v1: raw bits of the LAST rolling-window mean (f64
+    /// round-tripped via `to_bits`/`from_bits`; valid iff
+    /// `tfa_markouts > 0` — the single-threaded strategy is the only
+    /// writer, the test harness the only reader).
+    pub tfa_last_mean_bits: std::sync::atomic::AtomicU64,
 }
 
 impl SignalQuoter {
@@ -284,6 +516,11 @@ impl SignalQuoter {
             place_idx: HashMap::new(),
             prev_resting: Vec::new(),
             level_hist: VecDeque::new(),
+            tfa_pending: VecDeque::new(),
+            tfa_window: VecDeque::new(),
+            tfa_cooldown_until: None,
+            tfa_trigger: false,
+            tfa_prev_position: None,
         }
     }
 
@@ -349,6 +586,14 @@ impl SignalQuoter {
 
 impl Strategy for SignalQuoter {
     fn on_event(&mut self, ctx: &dte_backtester::EventCtx<'_>) -> Vec<Action> {
+        // REWORK WS2 / TFA v1 prelude (armed configs only): detect this
+        // event's own fills and drain matured mark-outs BEFORE the
+        // lifecycle tracker refreshes its previous-resting snapshot (the
+        // fill-price attribution reads that snapshot). Side-band state:
+        // when TFA is OFF this block never runs — bit-identical OFF path.
+        if self.cfg.tfa_markout_threshold.is_some() {
+            self.tfa_prelude(ctx);
+        }
         // Feed the feature extractor the same bytes the offline extraction
         // saw (train-serve parity by construction).
         if let Some(ev) = Self::sim_to_wire(ctx.event) {
@@ -377,6 +622,18 @@ impl Strategy for SignalQuoter {
         // the placement decision, so the decision-time level is part of
         // its own history.
         self.record_touch_snapshot(ctx);
+        // REWORK WS2 / TFA v1 book gate (armed configs only): a toxic
+        // rolling mark-out window, or an active cooldown, replaces the
+        // decision path with cancel-only (no new placements). Placed
+        // BEFORE the feature-row destructure so the gate's mutable state
+        // never overlaps the borrowed row; the trigger/cooldown rules are
+        // stream-wide, not window-scoped. OFF path: never called —
+        // bit-identical to the pre-TFA harness.
+        if self.cfg.tfa_markout_threshold.is_some() {
+            if let Some(actions) = self.tfa_book_gate(ctx) {
+                return actions;
+            }
+        }
         let (Some(row), Some(mid_x2)) = (self.last_row.as_ref(), ctx.book.mid_x2_raw()) else {
             return vec![];
         };
@@ -679,6 +936,181 @@ impl SignalQuoter {
             self.place_idx.insert(predicted_id, log.len() - 1);
         }
     }
+
+    // --- REWORK WS2: TFA v1 (Toxic Flow Avoidance) ----------------------
+    // Arm-only code paths (`cfg.tfa_markout_threshold.is_some()`): the
+    // OFF path never calls any of this (control-gate identity). The
+    // mark-out mechanics mirror `crates/strategy/src/engine.rs`
+    // (`PendingMarkout` FIFO + `drain_markouts`), lightweight in the
+    // quoter; the fill DETECTION uses the gate-harness's own side-band
+    // idiom (position delta across the inter-call boundary + the
+    // previous-call resting snapshot for price attribution).
+
+    /// Detect this event's own fills and drain matured mark-outs. Called
+    /// FIRST in `on_event` (armed only), so:
+    /// * `self.prev_resting` still holds the PREVIOUS call's
+    ///   `open_orders` — exactly the orders resting during this event's
+    ///   stream-apply step (the same idiom `track_lifecycle` relies on);
+    /// * `ctx.book` is this event's post-apply book for the mark-out
+    ///   mid sample.
+    ///
+    /// Fill detection: the position delta across the inter-call boundary
+    /// is exactly this event's stream-apply fills (places/cancels never
+    /// move position; the sim fills only during stream apply). At most
+    /// ONE resting order per side exists (a place only when the side is
+    /// empty), and one trade event prints at ONE price — the sim depletes
+    /// only orders at that price — so a single event never fills both
+    /// sides: the delta's sign always pins the filled side, and that
+    /// side's single resting order pins the fill price exactly (post-only
+    /// fills execute at our limit).
+    fn tfa_prelude(&mut self, ctx: &dte_backtester::EventCtx<'_>) {
+        // (1) own-fill detection.
+        let prev = self.tfa_prev_position.replace(ctx.position_raw);
+        if let Some(prev_pos) = prev {
+            let delta = ctx.position_raw - prev_pos;
+            if delta != 0 {
+                let side = if delta > 0 { Side::Bid } else { Side::Ask };
+                if let Some(price_raw) = self.tfa_fill_price(side) {
+                    self.tfa_pending.push_back(TfaPendingMarkout {
+                        fill_price_raw: price_raw,
+                        side_sign: if delta > 0 { 1.0 } else { -1.0 },
+                        due_ns: ctx.sim_time_ns + self.cfg.tfa_markout_horizon_ms * 1_000_000,
+                    });
+                }
+                // No attributable resting order (unreachable under the
+                // one-order-per-side geometry): the fill is skipped —
+                // count it via the markout counter NOT advancing rather
+                // than guessing a price.
+            }
+        }
+        // (2) drain matured mark-outs against the current book mid (the
+        // `engine.rs::drain_markouts` semantics: a due sample on a book
+        // without a mid stays pending, never fabricated).
+        let mut matured = false;
+        loop {
+            let Some(&head) = self.tfa_pending.front() else {
+                break;
+            };
+            if ctx.sim_time_ns < head.due_ns {
+                break;
+            }
+            let Some(mid_x2) = ctx.book.mid_x2_raw() else {
+                break;
+            };
+            self.tfa_pending.pop_front();
+            let mid_raw = (mid_x2 / 2) as f64;
+            let markout = (mid_raw - head.fill_price_raw as f64) * head.side_sign;
+            self.tfa_window.push_back(markout);
+            while self.tfa_window.len() > self.cfg.tfa_markout_window {
+                self.tfa_window.pop_front();
+            }
+            self.tele
+                .tfa_markouts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some(mean) = self.tfa_window_mean() {
+                self.tele
+                    .tfa_last_mean_bits
+                    .store(mean.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            }
+            matured = true;
+        }
+        // (3) EDGE trigger: armed only when new window data arrived on
+        // THIS event and the full window is toxic.
+        if matured && self.tfa_toxic() {
+            self.tfa_trigger = true;
+        }
+    }
+
+    /// Price of our resting order on `side` during this event's
+    /// stream-apply step: the PREVIOUS call's resting snapshot
+    /// (`prev_resting`, still un-refreshed at prelude time) joined
+    /// through `place_idx` into the decision-time place log. Exact under
+    /// the one-resting-order-per-side geometry.
+    fn tfa_fill_price(&self, side: Side) -> Option<i64> {
+        let log = self.tele.places_log.lock().ok()?;
+        self.prev_resting.iter().find_map(|id| {
+            let &idx = self.place_idx.get(id)?;
+            let rec = log.get(idx)?;
+            (rec.side == side).then_some(rec.price_raw)
+        })
+    }
+
+    /// Mean of the rolling mark-out window (`None` when empty — the
+    /// post-run readout uses this; the trigger path requires a FULL
+    /// window before consulting the mean).
+    fn tfa_window_mean(&self) -> Option<f64> {
+        let n = self.tfa_window.len();
+        if n == 0 {
+            None
+        } else {
+            Some(self.tfa_window.iter().sum::<f64>() / n as f64)
+        }
+    }
+
+    /// Toxicity rule v1: the window is FULL (`tfa_markout_window`
+    /// samples) AND its mean is below the threshold (negative = our
+    /// fills are being picked off).
+    fn tfa_toxic(&self) -> bool {
+        let Some(thr) = self.cfg.tfa_markout_threshold else {
+            return false;
+        };
+        self.tfa_window.len() >= self.cfg.tfa_markout_window
+            && self.tfa_window_mean().is_some_and(|mean| mean < thr)
+    }
+
+    /// Enter a cooldown at `now`: record the deadline, count the entry,
+    /// and cancel every resting order (the trigger action).
+    fn tfa_enter_cooldown(&mut self, ctx: &dte_backtester::EventCtx<'_>) -> Vec<Action> {
+        self.tfa_cooldown_until = Some(ctx.sim_time_ns + self.cfg.tfa_cooldown_ms * 1_000_000);
+        self.tele
+            .tfa_cooldowns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        ctx.open_orders
+            .iter()
+            .map(|o| Action::Cancel {
+                order_id: o.order_id,
+            })
+            .collect()
+    }
+
+    /// Book-cadence TFA gate (armed only): `Some(actions)` replaces the
+    /// decision path with cancel-only — an active cooldown (no new
+    /// placements; latency stragglers keep being cancelled), or a just-
+    /// fired toxic trigger (cancel everything + enter the cooldown).
+    ///
+    /// Trigger semantics (see the [`QuoterCfg`] TFA doc): the trigger is
+    /// EDGE-armed by `tfa_prelude` exactly when a mark-out arrival leaves
+    /// the full window toxic, and consumed here. At cooldown expiry the
+    /// quoter RESUMES normal quoting with the window retained — no
+    /// level re-evaluation of the frozen window (it cannot change while
+    /// shut, so a level rule would chain cooldowns forever); the next
+    /// mark-out to arrive is evaluated against the retained history.
+    /// `None` = proceed with the normal decision path.
+    fn tfa_book_gate(&mut self, ctx: &dte_backtester::EventCtx<'_>) -> Option<Vec<Action>> {
+        if let Some(until) = self.tfa_cooldown_until {
+            if ctx.sim_time_ns < until {
+                // Still cooling: keep cancelling latency stragglers
+                // (places enqueued before the trigger), place nothing.
+                return Some(
+                    ctx.open_orders
+                        .iter()
+                        .map(|o| Action::Cancel {
+                            order_id: o.order_id,
+                        })
+                        .collect(),
+                );
+            }
+            // Cooldown expired: clear it; the window is NOT re-evaluated
+            // here (edge semantics) — fall through to the armed-trigger
+            // check, then normal quoting.
+            self.tfa_cooldown_until = None;
+        }
+        if self.tfa_trigger {
+            self.tfa_trigger = false;
+            return Some(self.tfa_enter_cooldown(ctx));
+        }
+        None
+    }
 }
 
 /// Venue level qty at `(side, price_raw)` — the exact
@@ -724,27 +1156,140 @@ impl Strategy for Flat {
     }
 }
 
-/// Per-second PnL series from the simulator's equity curve
+/// Per-second equity diffs with their exact sample boundaries
+/// `(t0_ns, t1_ns, Δequity)` from the simulator's equity curve
 /// (mark-to-mid, sampled per `return_interval_ms`), restricted to the OOS
-/// quoting windows; the gate's Sharpe/DSR/PBO/bootstrap consume this shape.
-/// Equity is kept in the x2-mid raw domain — halved here (scale-free for
-/// Sharpe).
-fn per_second_pnl(report: &dte_backtester::SimReport, windows: &[(i64, i64)]) -> Vec<f64> {
+/// quoting windows. The identical pair set [`per_second_pnl`] consumes —
+/// refactored out so the CAPTURE series ([`capture_series`]) is aligned
+/// index-for-index with the raw series by construction. Equity is kept in
+/// the x2-mid raw domain — halved here (scale-free for Sharpe).
+fn per_second_samples(
+    report: &dte_backtester::SimReport,
+    windows: &[(i64, i64)],
+) -> Vec<(i64, i64, f64)> {
     let mut out = Vec::new();
     for (s_ms, e_ms) in windows {
         let s_ns = s_ms * 1_000_000;
         let e_ns = e_ms * 1_000_000;
-        let samples: Vec<i128> = report
+        let samples: Vec<(i64, i128)> = report
             .equity_curve
             .iter()
             .filter(|(ns, _)| *ns >= s_ns && *ns < e_ns)
-            .map(|(_, eq)| *eq)
+            .cloned()
             .collect();
         for pair in samples.windows(2) {
-            out.push((pair[1] - pair[0]) as f64 / 2.0);
+            out.push((pair[0].0, pair[1].0, (pair[1].1 - pair[0].1) as f64 / 2.0));
         }
     }
     out
+}
+
+/// Per-second PnL series from the simulator's equity curve — the
+/// Δequity column of [`per_second_samples`] (identical selection and
+/// arithmetic to the pre-capture implementation, pinned by the control
+/// asserts).
+fn per_second_pnl(report: &dte_backtester::SimReport, windows: &[(i64, i64)]) -> Vec<f64> {
+    per_second_samples(report, windows)
+        .into_iter()
+        .map(|(_, _, deq)| deq)
+        .collect()
+}
+
+/// Signed fill quantity in position units (a fill on a resting Bid order =
+/// we bought, +).
+fn signed_fill_qty(f: &dte_backtester::FillRecord) -> i64 {
+    match f.side {
+        Side::Bid => f.qty_raw,
+        Side::Ask => -f.qty_raw,
+    }
+}
+
+/// First mid-series entry at-or-after exchange-ms `t_ex` (the "first mid
+/// of each second" boundary convention of the capture metric: the earliest
+/// observed mid of the new second). `None` = no row at/after `t_ex`
+/// (archive tail) — the caller counts the miss instead of guessing.
+fn mid_at(rows: &[(i64, f64)], t_ex: i64) -> Option<f64> {
+    let i = rows.partition_point(|(ts, _)| *ts < t_ex);
+    rows.get(i).map(|(_, m)| *m)
+}
+
+/// POSITION-NEUTRAL CAPTURE SERIES (rework Workstream 2 PRIMARY METRIC).
+///
+/// `capture_t = Δequity_t − position_{t−1} · Δmid_t`: the per-second
+/// equity change minus the mid move the position held INTO the second
+/// rode — the queue/spread capture the strategy actually earned, with the
+/// accidental TREND DRIFT of held inventory subtracted. Raw Sharpe of an
+/// inventory strategy on a trending window conflates the two (SIM
+/// HONESTY decomposition: sym1 +22.98 USD PnL vs +24.44 USD trend drift
+/// on a terminal short); capture ≪ raw ⇒ the run was riding the trend.
+///
+/// Constructions (all documented approximations):
+/// * **Position** is reconstructed EXACTLY from the fill records
+///   (post-pass): `position(t) = Σ signed qty of fills with ts ≤ t`
+///   (i64 raw qty; fills are in stream order). Fills INSIDE second t are
+///   treated as not held during t (v1 convention: their intra-second
+///   mark-to-market stays in capture — it is the holding leg of a fill,
+///   not queue capture).
+/// * **Δmid** is the mid move between the pair's second boundaries, the
+///   "first mid of each second" convention ([`mid_at`]: the first
+///   extraction-row mid at/after each boundary). The per-second mid
+///   series comes from the OFFLINE extraction rows (exchange ts + the
+///   constant archive offset → the sim axis the equity grid lives on) —
+///   so boundary mids are sampled up to one book-event gap after the
+///   exact grid instant, and a boundary with no row at/after it (archive
+///   tail) zeroes that pair's drift term. Both effects are counted and
+///   returned as `misses` (over `pairs`).
+/// * **Units**: everything in raw quote (1e-10 USDT). Δequity is halved
+///   from the x2 domain (same as [`per_second_pnl`]); the drift term is
+///   `position_raw · Δmid_raw` where `Δmid_raw = Δmid_usdt · PRICE_SCALE`
+///   (raw qty × raw price = 1e-6 coin · 1e-4 USDT = 1e-10 USDT exactly).
+///
+/// Returns `(capture series, mid-miss count, pair count)` — aligned
+/// index-for-index with [`per_second_pnl`] on the same inputs by
+/// construction (same window filter, same pairing).
+fn capture_series(
+    report: &dte_backtester::SimReport,
+    windows: &[(i64, i64)],
+    mid_rows: &[(i64, f64)],
+    offset_ms: i64,
+) -> (Vec<f64>, usize, usize) {
+    let mut out = Vec::new();
+    let mut fill_i = 0usize; // monotone cursor: boundaries are non-decreasing across windows
+    let mut pos = 0i64;
+    let (mut misses, mut pairs) = (0usize, 0usize);
+    for (s_ms, e_ms) in windows {
+        let s_ns = s_ms * 1_000_000;
+        let e_ns = e_ms * 1_000_000;
+        let samples: Vec<(i64, i128)> = report
+            .equity_curve
+            .iter()
+            .filter(|(ns, _)| *ns >= s_ns && *ns < e_ns)
+            .cloned()
+            .collect();
+        for pair in samples.windows(2) {
+            let (t0, eq0) = (pair[0].0, pair[0].1);
+            let (t1, eq1) = (pair[1].0, pair[1].1);
+            // Position held INTO the second: fills up to AND INCLUDING t0.
+            while fill_i < report.fills.len() && report.fills[fill_i].ts_ns <= t0 {
+                pos += signed_fill_qty(&report.fills[fill_i]);
+                fill_i += 1;
+            }
+            let deq = (eq1 - eq0) as f64 / 2.0;
+            pairs += 1;
+            let drift = match (
+                mid_at(mid_rows, t0 / 1_000_000 - offset_ms),
+                mid_at(mid_rows, t1 / 1_000_000 - offset_ms),
+            ) {
+                (Some(m0), Some(m1)) => pos as f64 * (m1 - m0) * PRICE_SCALE as f64,
+                _ => {
+                    misses += 1;
+                    0.0
+                }
+            };
+            out.push(deq - drift);
+        }
+    }
+    (out, misses, pairs)
 }
 
 fn sharpe(series: &[f64]) -> f64 {
@@ -806,16 +1351,19 @@ fn sym_files(root: &std::path::Path, sym_dir: &str) -> Vec<PathBuf> {
 /// the committed `gate_ridge_oos_after_fees` control numbers stay
 /// bit-identical), then the Huber M-estimator set on the SAME design
 /// matrices (`fit_huber(..., lambda 1.0, delta None → auto 1.4826·MAD,
-/// 25 IRLS sweeps, tol 1e-9)`) — plus the labeled-row count and the raw
-/// event count. `t0` is the sweep clock for the progress line.
+/// 25 IRLS sweeps, tol 1e-9)`) — plus the labeled-row count, the raw
+/// event count, and the full-archive per-row `(exchange ts_ms, mid)`
+/// series the CAPTURE Sharpe's per-second mid boundaries binary-search
+/// ([`capture_series`]; ts-sorted by construction — asserted). `t0` is
+/// the sweep clock for the progress line.
 fn extract_and_fit(
     files: &[PathBuf],
     tick_raw: i64,
     horizon_ms: i64,
     wf: WfConfig,
     t0: std::time::Instant,
-) -> (FoldSpecs, FoldSpecs, usize, u64) {
-    // (Ridge — committed control path, Huber — Stage G, labeled rows, events)
+) -> (FoldSpecs, FoldSpecs, usize, u64, Vec<(i64, f64)>) {
+    // (Ridge — committed control path, Huber — Stage G, labeled rows, events, mid series)
     let fcfg = sym_fcfg(tick_raw);
     let extraction = extract_archive(files, &fcfg).expect("archive extraction");
     println!(
@@ -830,6 +1378,11 @@ fn extract_and_fit(
         t0.elapsed()
     );
     assert_eq!(extraction.stats.crc_failures, 0);
+    let mid_rows: Vec<(i64, f64)> = extraction.rows.iter().map(|r| (r.ts_ms, r.mid)).collect();
+    assert!(
+        mid_rows.windows(2).all(|w| w[0].0 <= w[1].0),
+        "mid series must be ts-nondecreasing (partition-point contract)"
+    );
     let labeled = label_rows(&extraction.rows, horizon_ms);
     assert!(labeled.len() > 10_000, "too few labeled rows for the gate");
     let n_labeled = labeled.len();
@@ -895,15 +1448,15 @@ fn extract_and_fit(
     }
     assert!(!fold_specs.is_empty(), "no OOS folds");
     assert_eq!(huber_specs.len(), fold_specs.len());
-    (fold_specs, huber_specs, n_labeled, events_read)
+    (fold_specs, huber_specs, n_labeled, events_read, mid_rows)
 }
 
 #[test]
-#[ignore = "PROJECT GATE — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+#[ignore = "PROJECT GATE — needs real archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
 fn gate_ridge_oos_after_fees() {
     let t0 = std::time::Instant::now();
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
     );
     let horizon_ms = 250;
     let wf = WfConfig {
@@ -921,6 +1474,11 @@ fn gate_ridge_oos_after_fees() {
     let mut pooled_a1: Vec<f64> = Vec::new();
     let mut pooled_base: Vec<f64> = Vec::new();
     let mut pooled_free: Vec<f64> = Vec::new();
+    // REWORK WS2: pooled position-neutral CAPTURE series (primary metric).
+    let mut pooled_cap_a2: Vec<f64> = Vec::new();
+    let mut pooled_cap_a1: Vec<f64> = Vec::new();
+    let mut pooled_cap_base: Vec<f64> = Vec::new();
+    let mut pooled_cap_free: Vec<f64> = Vec::new();
     let (mut fills_a2, mut fills_a1) = (0usize, 0usize);
     let (mut fees_a2, mut fees_a1) = (0i128, 0i128);
     let mut digest_pairs: Vec<(u64, u64)> = Vec::new(); // (α1, α2) per symbol
@@ -933,7 +1491,7 @@ fn gate_ridge_oos_after_fees() {
         let files = sym_files(&root, sym_dir);
         // Stage G: the Huber spec set is built by the shared harness but
         // this committed control gate stays Ridge-only (bit-compatibility).
-        let (fold_specs, _huber_specs, n_labeled, events) =
+        let (fold_specs, _huber_specs, n_labeled, events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         total_events += events;
         total_labeled += n_labeled;
@@ -989,9 +1547,38 @@ fn gate_ridge_oos_after_fees() {
         let series_alpha1 = per_second_pnl(&rep_alpha1, &windows);
         let series_base = per_second_pnl(&rep_base, &windows);
 
+        // REWORK WS2: position-neutral CAPTURE series (primary metric) —
+        // aligned index-for-index with the raw series by construction.
+        let (cap_alpha2, miss_a2, pairs_a2) =
+            capture_series(&rep_alpha2, &windows, &mid_rows, offset_ms);
+        let (cap_alpha1, miss_a1, pairs_a1) =
+            capture_series(&rep_alpha1, &windows, &mid_rows, offset_ms);
+        let (cap_base, miss_base, pairs_base) =
+            capture_series(&rep_base, &windows, &mid_rows, offset_ms);
+        assert_eq!(
+            cap_alpha2.len(),
+            series_alpha2.len(),
+            "capture/raw alignment"
+        );
+        assert_eq!(
+            cap_alpha1.len(),
+            series_alpha1.len(),
+            "capture/raw alignment"
+        );
+        assert_eq!(cap_base.len(), series_base.len(), "capture/raw alignment");
+        // Baseline pipeline sanity: no fills ⇒ position ≡ 0 ⇒ capture is
+        // the raw series bit-for-bit (zero drift either way).
+        assert!(
+            cap_base.iter().zip(&series_base).all(|(c, r)| c == r),
+            "baseline capture must equal raw (no fills)"
+        );
+
         let s2 = sharpe(&series_alpha2);
         let s1 = sharpe(&series_alpha1);
         let s0 = sharpe(&series_base);
+        // CAPTURE (primary): Sharpe + maxDD of the position-neutral series.
+        let (cs2, cdd2) = (sharpe(&cap_alpha2), max_drawdown(&cap_alpha2));
+        let (cs1, cdd1) = (sharpe(&cap_alpha1), max_drawdown(&cap_alpha1));
 
         // Fee-drag decomposition (plan III.7.1 sensitivity): identical run
         // at MM-program fees (maker 0 / taker 0). If the alpha exists but
@@ -1006,19 +1593,52 @@ fn gate_ridge_oos_after_fees() {
             dte_backtester::run_archive(&files, &mut s_free, &zero_fee_cfg).expect("zero-fee sim");
         let series_free = per_second_pnl(&rep_a2_free, &windows);
         let s_free = sharpe(&series_free);
+        let (cap_free, _miss_free, _pairs_free) =
+            capture_series(&rep_a2_free, &windows, &mid_rows, offset_ms);
+        assert_eq!(cap_free.len(), series_free.len(), "capture/raw alignment");
+        let cs_free = sharpe(&cap_free);
 
+        // REWORK WS2 primary-metric prints: raw AND capture Sharpe (+ capture
+        // maxDD) per run; capture ≪ raw ⇒ the run was riding the trend.
+        // Drift share = 1 − mean(capture)/mean(raw) (≈0 neutral; ≈1 pure
+        // drift; undefined/printed as "-" when the raw mean is ~0).
+        let drift_share = |raw: &[f64], cap: &[f64]| -> String {
+            let (mr, mc) = (raw.iter().sum::<f64>(), cap.iter().sum::<f64>());
+            if mr.abs() < 1e-9 {
+                "-".to_string()
+            } else {
+                format!("{:.2}", 1.0 - mc / mr)
+            }
+        };
         println!(
-            "  a2: sharpe={s2:.3} fills={}; a1: sharpe={s1:.3} fills={}; base: sharpe={s0:.3} fills={}",
+            "  a2: raw sharpe={s2:.3} CAPTURE sharpe={cs2:.3} capture maxDD={:.4}$ drift-share={} fills={}",
+            cdd2 / RAW_QUOTE_PER_USDT,
+            drift_share(&series_alpha2, &cap_alpha2),
             rep_alpha2.fills.len(),
+        );
+        println!(
+            "  a1: raw sharpe={s1:.3} CAPTURE sharpe={cs1:.3} capture maxDD={:.4}$ drift-share={} fills={}; base: sharpe={s0:.3} fills={} (base capture ≡ raw: no fills)",
+            cdd1 / RAW_QUOTE_PER_USDT,
+            drift_share(&series_alpha1, &cap_alpha1),
             rep_alpha1.fills.len(),
             rep_base.fills.len()
         );
         println!(
-            "  fees: a2={} a1={}; ZERO-FEE a2 diagnostic: fills={} sharpe={s_free:.3}; t={:?}",
+            "  fees: a2={} a1={}; ZERO-FEE a2 diagnostic: fills={} raw sharpe={s_free:.3} CAPTURE sharpe={cs_free:.3}; t={:?}",
             rep_alpha2.fees_total_raw,
             rep_alpha1.fees_total_raw,
             rep_a2_free.fills.len(),
             t0.elapsed()
+        );
+        println!(
+            "  capture mid coverage: a2 {}/{} pairs resolved ({} carried/missing), a1 {}/{}, base {}/{}",
+            pairs_a2 - miss_a2,
+            pairs_a2,
+            miss_a2,
+            pairs_a1 - miss_a1,
+            pairs_a1,
+            pairs_base - miss_base,
+            pairs_base,
         );
 
         fills_a2 += rep_alpha2.fills.len();
@@ -1029,7 +1649,8 @@ fn gate_ridge_oos_after_fees() {
 
         // Pool with per-symbol alignment (truncate to the shortest of the
         // compared series; the zero-fee diagnostic pool is truncated to
-        // the same length for the pooled fee-drag number).
+        // the same length for the pooled fee-drag number). Capture series
+        // pool with the SAME truncation (same pair count by assertion).
         let n = series_alpha2
             .len()
             .min(series_alpha1.len())
@@ -1039,12 +1660,21 @@ fn gate_ridge_oos_after_fees() {
         pooled_a1.extend_from_slice(&series_alpha1[..n]);
         pooled_base.extend_from_slice(&series_base[..n]);
         pooled_free.extend_from_slice(&series_free[..n]);
+        pooled_cap_a2.extend_from_slice(&cap_alpha2[..n]);
+        pooled_cap_a1.extend_from_slice(&cap_alpha1[..n]);
+        pooled_cap_base.extend_from_slice(&cap_base[..n]);
+        pooled_cap_free.extend_from_slice(&cap_free[..n]);
     }
 
     // --- pooled (3-symbol portfolio) statistics ---
     let s2 = sharpe(&pooled_a2);
     let s1 = sharpe(&pooled_a1);
     let s0 = sharpe(&pooled_base);
+    // REWORK WS2: pooled CAPTURE statistics (primary metric).
+    let cs2 = sharpe(&pooled_cap_a2);
+    let cs1 = sharpe(&pooled_cap_a1);
+    let cdd2 = max_drawdown(&pooled_cap_a2);
+    let cdd1 = max_drawdown(&pooled_cap_a1);
     let p_value = block_bootstrap_pvalue(&pooled_a2, &pooled_base, 60, 2000, 0xD7E);
     // PBO across the three tried configs (NOISY at 3 — the honest
     // multi-config CSCV PBO is gate_pbo_cscv_sweep's job).
@@ -1061,15 +1691,31 @@ fn gate_ridge_oos_after_fees() {
         "archive: {total_events} events, {total_labeled} labeled rows, {total_folds} folds, t={:?}",
         t0.elapsed()
     );
-    println!("alpha=2.0: sharpe={s2:.3}  fills={fills_a2}  fees={fees_a2}");
-    println!("alpha=1.0: sharpe={s1:.3}  fills={fills_a1}  fees={fees_a1}");
-    println!("baseline : sharpe={s0:.3}  fills=0");
     println!(
-        "ZERO-FEE pooled diagnostic: sharpe={:.3}",
-        sharpe(&pooled_free)
+        "alpha=2.0: raw sharpe={s2:.3} CAPTURE sharpe={cs2:.3} capture maxDD={:.4}$  fills={fills_a2}  fees={fees_a2}",
+        cdd2 / RAW_QUOTE_PER_USDT
+    );
+    println!(
+        "alpha=1.0: raw sharpe={s1:.3} CAPTURE sharpe={cs1:.3} capture maxDD={:.4}$  fills={fills_a1}  fees={fees_a1}",
+        cdd1 / RAW_QUOTE_PER_USDT
+    );
+    println!("baseline : sharpe={s0:.3}  fills=0 (capture ≡ raw: zero position, zero drift)");
+    println!(
+        "ZERO-FEE pooled diagnostic: raw sharpe={:.3} CAPTURE sharpe={:.3}",
+        sharpe(&pooled_free),
+        sharpe(&pooled_cap_free)
     );
     println!("bootstrap p(α2 ≤ base) = {p_value:.4}");
     println!("PBO(3 configs, noisy) = {pbo:.3}");
+    // REWORK WS2 primary readout: the position-neutral capture verdict
+    // (PRINTED, the campaign's key number; raw Sharpe stays for the
+    // trend-drift comparison — capture ≪ raw ⇒ trend-dominated).
+    let cap_verdict = if cs2 > 0.0 {
+        "capture positive — queue/spread capture survives trend removal"
+    } else {
+        "capture non-positive — no position-neutral edge (rework verdict)"
+    };
+    println!("CAPTURE VERDICT (primary, pooled α2): {cap_verdict}");
 
     // Plan II.5 verdict: positive OOS Sharpe after fees AND bootstrap
     // significance.
@@ -1138,15 +1784,15 @@ const SWEEP_CONFIGS: [(&str, f64, f64, i64, f64); 9] = [
 /// [`gate_ridge_oos_after_fees`]).
 ///
 /// ```sh
-/// DTE_ARCHIVE_DIR=<data/live abs path> cargo test -p dte-alpha \
+/// DTE_ARCHIVE_DIR=<frozen_v07 abs path> cargo test -p dte-alpha \
 ///   --test gate_ridge_oos gate_pbo_cscv_sweep -- --ignored --release --nocapture
 /// ```
 #[test]
-#[ignore = "PBO/CSCV sweep — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+#[ignore = "PBO/CSCV sweep — needs real archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
 fn gate_pbo_cscv_sweep() {
     let t0 = std::time::Instant::now();
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
     );
     let horizon_ms = 250;
     let wf = WfConfig {
@@ -1161,10 +1807,14 @@ fn gate_pbo_cscv_sweep() {
     // Pooled (portfolio) per-second OOS series per config, aligned by
     // per-symbol truncation to the shortest series of the symbol pass.
     let mut pooled: Vec<Vec<f64>> = vec![Vec::new(); n_cfgs];
+    let mut pooled_cap: Vec<Vec<f64>> = vec![Vec::new(); n_cfgs]; // REWORK WS2: capture (primary)
     let mut pooled_base: Vec<f64> = Vec::new();
     // Per-config fills per symbol ([cfg][sym]) and totals.
     let mut fills_sym: Vec<Vec<usize>> = vec![Vec::new(); n_cfgs];
     let mut fees = vec![0i128; n_cfgs];
+    // REWORK WS2: capture mid-coverage counters per config (over all
+    // symbols) — the capture metric's mid-coverage honesty print.
+    let (mut cap_misses, mut cap_pairs) = (vec![0usize; n_cfgs], vec![0usize; n_cfgs]);
     // Per-config fill digests per symbol — the "sweep moves behavior"
     // mechanical assert compares against the prod config per symbol.
     let mut digests: Vec<Vec<u64>> = vec![Vec::new(); n_cfgs];
@@ -1173,7 +1823,7 @@ fn gate_pbo_cscv_sweep() {
     for &(sym_dir, tick_raw) in SYMBOLS.iter() {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (fold_specs, _huber_specs, n_labeled, events) =
+        let (fold_specs, _huber_specs, n_labeled, events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         total_events += events;
         total_labeled += n_labeled;
@@ -1190,6 +1840,7 @@ fn gate_pbo_cscv_sweep() {
 
         // One simulator pass per config; series held for this symbol only.
         let mut sym_series: Vec<Vec<f64>> = Vec::with_capacity(n_cfgs);
+        let mut sym_caps: Vec<Vec<f64>> = Vec::with_capacity(n_cfgs);
         for (ci, &(name, alpha, threshold_raw, cap_raw, offset_ticks)) in
             SWEEP_CONFIGS.iter().enumerate()
         {
@@ -1198,6 +1849,9 @@ fn gate_pbo_cscv_sweep() {
                 threshold_raw,
                 position_cap_raw: cap_raw,
                 quote_offset_ticks: offset_ticks,
+                // TFA stays OFF across the sweep (control-path identity;
+                // the new fields inherit prod's OFF defaults).
+                ..QuoterCfg::prod(alpha)
             };
             let mut strat = SignalQuoter::new(
                 cfg,
@@ -1217,7 +1871,14 @@ fn gate_pbo_cscv_sweep() {
             fills_sym[ci].push(report.fills.len());
             fees[ci] += report.fees_total_raw;
             digests[ci].push(report.fills_digest());
-            sym_series.push(per_second_pnl(&report, &windows));
+            let series = per_second_pnl(&report, &windows);
+            // REWORK WS2: capture series, pooled with the same truncation.
+            let (cap, miss, pairs) = capture_series(&report, &windows, &mid_rows, offset_ms);
+            assert_eq!(cap.len(), series.len(), "capture/raw alignment");
+            cap_misses[ci] += miss;
+            cap_pairs[ci] += pairs;
+            sym_caps.push(cap);
+            sym_series.push(series);
         }
 
         // Per-symbol alignment: truncate all columns (+ baseline) to the
@@ -1232,6 +1893,9 @@ fn gate_pbo_cscv_sweep() {
         for (ci, series) in sym_series.iter().enumerate() {
             pooled[ci].extend_from_slice(&series[..n_sym]);
         }
+        for (ci, cap) in sym_caps.iter().enumerate() {
+            pooled_cap[ci].extend_from_slice(&cap[..n_sym]);
+        }
         pooled_base.extend_from_slice(&series_base[..n_sym]);
     }
 
@@ -1243,11 +1907,22 @@ fn gate_pbo_cscv_sweep() {
     println!("=== PBO/CSCV SWEEP (Ridge OOS, after fees, pooled symbols) ===");
     println!("archive: {total_events} events, {total_labeled} labeled rows, {total_folds} folds");
     println!(
-        "{:<14} {:>5} {:>7} {:>7} {:>7} {:>6} {:>9} {:>8} {:>13} {:>7}",
-        "config", "alpha", "thr", "eff_thr", "cap", "off", "sharpe", "fills", "fees_raw", "p"
+        "{:<14} {:>5} {:>7} {:>7} {:>7} {:>6} {:>9} {:>9} {:>10} {:>8} {:>13} {:>7}",
+        "config",
+        "alpha",
+        "thr",
+        "eff_thr",
+        "cap",
+        "off",
+        "sharpe",
+        "capSR",
+        "capDD$",
+        "fills",
+        "fees_raw",
+        "p"
     );
     println!(
-        "{:<14} {:>5} {:>7} {:>7} {:>7} {:>6} {:>9} {:>8} {:>13} {:>7}",
+        "{:<14} {:>5} {:>7} {:>7} {:>7} {:>6} {:>9} {:>9} {:>10} {:>8} {:>13} {:>7}",
         "baseline(a=0)",
         "-",
         "-",
@@ -1255,6 +1930,8 @@ fn gate_pbo_cscv_sweep() {
         "-",
         "-",
         format!("{:.2}", sharpe(&pooled_base)),
+        "-",
+        "-",
         0,
         "-",
         "-"
@@ -1265,15 +1942,25 @@ fn gate_pbo_cscv_sweep() {
     {
         let series = &pooled[ci];
         let s = sharpe(series);
+        // REWORK WS2 primary metric columns: capture Sharpe + capture maxDD
+        // (USDT) on the pooled position-neutral series.
+        let cs = sharpe(&pooled_cap[ci]);
+        let cdd = max_drawdown(&pooled_cap[ci]) / RAW_QUOTE_PER_USDT;
         let p = block_bootstrap_pvalue(series, &pooled_base, 60, 2000, 0xD7E);
         let eff = threshold_raw / alpha.max(0.25);
         let fills_total: usize = fills_sym[ci].iter().sum();
         println!(
-            "{:<14} {:>5.1} {:>7.1} {:>7.1} {:>7} {:>6.1} {:>9.2} {:>8} {:>13} {:>7.4}",
-            name, alpha, threshold_raw, eff, cap_raw, offset_ticks, s, fills_total, fees[ci], p
+            "{:<14} {:>5.1} {:>7.1} {:>7.1} {:>7} {:>6.1} {:>9.2} {:>9.2} {:>10.4} {:>8} {:>13} {:>7.4}",
+            name, alpha, threshold_raw, eff, cap_raw, offset_ticks, s, cs, cdd, fills_total, fees[ci], p
         );
         let sym_fills: Vec<String> = fills_sym[ci].iter().map(|f| f.to_string()).collect();
-        println!("{:<14} fills/sym: {}", name, sym_fills.join("/"));
+        println!(
+            "{:<14} fills/sym: {}  mid coverage: {}/{} pairs",
+            name,
+            sym_fills.join("/"),
+            cap_pairs[ci] - cap_misses[ci],
+            cap_pairs[ci]
+        );
         // Non-annualized per-observation SR (DSR input).
         let n_obs = series.len() as f64;
         let mean = series.iter().sum::<f64>() / n_obs;
@@ -1471,11 +2158,15 @@ fn fifo_worst_round_trip_loss(fills: &[dte_backtester::FillRecord]) -> f64 {
 
 /// One symbol's comparison-table inputs (Stage G): per-second OOS series
 /// per model (already truncated to the symbol's shortest compared length),
-/// fill counts, and worst FIFO-matched round-trip losses (raw quote units).
+/// their position-neutral CAPTURE counterparts (REWORK WS2 primary
+/// metric), fill counts, and worst FIFO-matched round-trip losses (raw
+/// quote units).
 struct SymRow {
     sym: String,
     ridge: Vec<f64>,
     huber: Vec<f64>,
+    cap_ridge: Vec<f64>,
+    cap_huber: Vec<f64>,
     fills_ridge: usize,
     fills_huber: usize,
     rt_ridge: f64,
@@ -1498,24 +2189,27 @@ struct SymRow {
 /// The **DD GATE verdict is PRINTED, never asserted**: PASS iff
 /// maxDD(huber) ≤ maxDD(ridge) on the POOLED series. Mechanical asserts
 /// only: fold-fit determinism (inside [`extract_and_fit`]), pooled lengths
-/// equal, fills > 10 per model — plus the CONTROL CHECK pinning the Ridge
-/// α2 pooled Sharpe/fills to the post-fix re-measured values (−1.546 /
-/// 597; the pre-fix committed numbers 11.145 / 285 were measured on the
-/// buggy stack — equity double-count C1 + stale-book features N3 — see
-/// the 2026-12-12 review re-measure), proving harness changes leave the
-/// Ridge path bit-identical.
+/// equal, fills > 10 per model — plus the CONTROL CHECK, now an
+/// ENV-PINNED re-measure-and-print control (REWORK CAMPAIGN CONTRACT):
+/// the Ridge α2 pooled Sharpe/fills are pinned to `DTE_CONTROL_JSON`
+/// (`{"fills":581,"sharpe":-0.574}` for the current FeatureRow-v2 campaign, measured 2026-12-12 on frozen_v07 —
+/// the pre-fix committed numbers 11.145 / 285 were measured on the buggy
+/// stack; WS1's FeatureRow v2 rebuilds them, re-pin per campaign), with a
+/// loud measure-and-print notice when the env var is absent.
 ///
 /// ```sh
-/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/live" \
+/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+///   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
 ///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_huber_vs_ridge
 /// ```
-/// (run from `crates/alpha`).
+/// (run from the workspace root; NEVER `data/live` — a recorder is
+/// writing to it).
 #[test]
-#[ignore = "Huber-vs-Ridge DD gate — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+#[ignore = "Huber-vs-Ridge DD gate — needs real archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
 fn gate_huber_vs_ridge() {
     let t0 = std::time::Instant::now();
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
     );
     let horizon_ms = 250;
     let wf = WfConfig {
@@ -1532,6 +2226,9 @@ fn gate_huber_vs_ridge() {
     let mut pooled_ridge: Vec<f64> = Vec::new();
     let mut pooled_huber: Vec<f64> = Vec::new();
     let mut pooled_base: Vec<f64> = Vec::new();
+    // REWORK WS2: pooled position-neutral CAPTURE series (primary metric).
+    let mut pooled_cap_ridge: Vec<f64> = Vec::new();
+    let mut pooled_cap_huber: Vec<f64> = Vec::new();
     let (mut fills_ridge, mut fills_huber) = (0usize, 0usize);
     // Per-symbol table rows ([`SymRow`]; series already truncated to this
     // symbol's shortest compared length).
@@ -1540,7 +2237,7 @@ fn gate_huber_vs_ridge() {
     for (sym_dir, tick_raw) in SYMBOLS {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (ridge_specs, huber_specs, _n_labeled, _events) =
+        let (ridge_specs, huber_specs, _n_labeled, _events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         let windows_r: Vec<(i64, i64)> = ridge_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
         let windows_h: Vec<(i64, i64)> = huber_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
@@ -1593,6 +2290,11 @@ fn gate_huber_vs_ridge() {
         let series_ridge = per_second_pnl(&rep_ridge, &windows);
         let series_huber = per_second_pnl(&rep_huber, &windows);
         let series_base = per_second_pnl(&rep_base, &windows);
+        // REWORK WS2: position-neutral CAPTURE series (primary metric).
+        let (cap_ridge, miss_r, pairs_r) =
+            capture_series(&rep_ridge, &windows, &mid_rows, offset_ms);
+        let (cap_huber, miss_h, pairs_h) =
+            capture_series(&rep_huber, &windows, &mid_rows, offset_ms);
 
         // Per-symbol alignment: truncate to the shortest of the compared
         // series before pooling (control-gate convention).
@@ -1601,21 +2303,35 @@ fn gate_huber_vs_ridge() {
             .min(series_huber.len())
             .min(series_base.len());
         assert!(n > 0, "{sym_dir}: empty per-second series");
+        assert_eq!(cap_ridge.len(), series_ridge.len(), "capture/raw alignment");
+        assert_eq!(cap_huber.len(), series_huber.len(), "capture/raw alignment");
 
         // Worst realized round trip per model (this symbol's fills only —
         // one sim = one symbol lifecycle).
         let rt_ridge = fifo_worst_round_trip_loss(&rep_ridge.fills);
         let rt_huber = fifo_worst_round_trip_loss(&rep_huber.fills);
 
+        println!(
+            "  capture mid coverage: ridge {}/{} pairs, huber {}/{} pairs",
+            pairs_r - miss_r,
+            pairs_r,
+            pairs_h - miss_h,
+            pairs_h,
+        );
+
         pooled_ridge.extend_from_slice(&series_ridge[..n]);
         pooled_huber.extend_from_slice(&series_huber[..n]);
         pooled_base.extend_from_slice(&series_base[..n]);
+        pooled_cap_ridge.extend_from_slice(&cap_ridge[..n]);
+        pooled_cap_huber.extend_from_slice(&cap_huber[..n]);
         fills_ridge += rep_ridge.fills.len();
         fills_huber += rep_huber.fills.len();
         sym_rows.push(SymRow {
             sym: sym_dir.to_string(),
             ridge: series_ridge[..n].to_vec(),
             huber: series_huber[..n].to_vec(),
+            cap_ridge: cap_ridge[..n].to_vec(),
+            cap_huber: cap_huber[..n].to_vec(),
             fills_ridge: rep_ridge.fills.len(),
             fills_huber: rep_huber.fills.len(),
             rt_ridge,
@@ -1625,8 +2341,13 @@ fn gate_huber_vs_ridge() {
 
     // --- pooled (3-symbol portfolio) statistics ---
     let s_ridge = sharpe(&pooled_ridge); // control-check pinned below
+                                         // REWORK WS2 primary metrics: capture Sharpe per model, pooled.
+    let cs_ridge = sharpe(&pooled_cap_ridge);
+    let cs_huber = sharpe(&pooled_cap_huber);
     let dd_ridge = max_drawdown(&pooled_ridge);
     let dd_huber = max_drawdown(&pooled_huber);
+    let cdd_ridge = max_drawdown(&pooled_cap_ridge);
+    let cdd_huber = max_drawdown(&pooled_cap_huber);
     let pf_ridge = profit_factor(&pooled_ridge);
     let pf_huber = profit_factor(&pooled_huber);
     let (_, cvar_ridge) = var_cvar99(&pooled_ridge);
@@ -1644,30 +2365,35 @@ fn gate_huber_vs_ridge() {
 
     // Comparison table: per symbol AND pooled, raw-quote money converted
     // to USDT (÷ 1e10). PF prints "inf" when a model has no losing second.
+    // REWORK WS2: every row carries the position-neutral CAPTURE Sharpe +
+    // capture maxDD next to the raw Sharpe (the primary metric — capture ≪
+    // raw ⇒ the raw number was riding the trend).
     let header = |title: &str| {
         println!("{title}");
         println!(
-            "{:<15} {:>8} {:>12} {:>8} {:>12} {:>12} {:>14} {:>10} {:>7}",
+            "{:<15} {:>8} {:>9} {:>12} {:>10} {:>8} {:>12} {:>14} {:>10} {:>7}",
             "model",
             "sharpe",
+            "capSR",
+            "capDD(USDT)",
             "maxDD(USDT)",
             "PF",
-            "VaR99(USDT)",
             "CVaR99(USDT)",
             "worstRT(raw)",
             "worstRT",
             "fills"
         );
     };
-    let row = |name: &str, series: &[f64], fills: usize, worst_rt: f64| {
-        let (v99, c99) = var_cvar99(series);
+    let row = |name: &str, series: &[f64], cap: &[f64], fills: usize, worst_rt: f64| {
+        let (_, c99) = var_cvar99(series);
         println!(
-            "{:<15} {:>8.3} {:>12.4} {:>8.2} {:>12.4} {:>12.4} {:>14.3e} {:>10.4} {:>7}",
+            "{:<15} {:>8.3} {:>9.3} {:>12.4} {:>10.4} {:>8.2} {:>12.4} {:>14.3e} {:>10.4} {:>7}",
             name,
             sharpe(series),
+            sharpe(cap),
+            max_drawdown(cap) / RAW_QUOTE_PER_USDT,
             max_drawdown(series) / RAW_QUOTE_PER_USDT,
             profit_factor(series),
-            v99 / RAW_QUOTE_PER_USDT,
             c99 / RAW_QUOTE_PER_USDT,
             worst_rt,
             worst_rt / RAW_QUOTE_PER_USDT,
@@ -1684,12 +2410,14 @@ fn gate_huber_vs_ridge() {
         row(
             &format!("{} ridge", r.sym),
             &r.ridge,
+            &r.cap_ridge,
             r.fills_ridge,
             r.rt_ridge,
         );
         row(
             &format!("{} huber", r.sym),
             &r.huber,
+            &r.cap_huber,
             r.fills_huber,
             r.rt_huber,
         );
@@ -1699,14 +2427,24 @@ fn gate_huber_vs_ridge() {
     row(
         "ridge (control)",
         &pooled_ridge,
+        &pooled_cap_ridge,
         fills_ridge,
         rt_ridge_pooled,
     );
     row(
         "huber (stage G)",
         &pooled_huber,
+        &pooled_cap_huber,
         fills_huber,
         rt_huber_pooled,
+    );
+    // REWORK WS2 primary readout (printed): trend-drift share of the raw
+    // numbers, per model — capture ≪ raw ⇒ the run was riding the trend.
+    println!(
+        "CAPTURE (primary): ridge raw {s_ridge:.3} vs capture {cs_ridge:.3} (cap maxDD {:.4}$); huber raw {:.3} vs capture {cs_huber:.3} (cap maxDD {:.4}$)",
+        cdd_ridge / RAW_QUOTE_PER_USDT,
+        sharpe(&pooled_huber),
+        cdd_huber / RAW_QUOTE_PER_USDT,
     );
     println!(
         "bootstrap p(huber ≤ base) = {p_huber:.4}   (ridge reference: {p_ridge:.4}; block 60, 2000 iters, seed 0xD7E)"
@@ -1753,20 +2491,15 @@ fn gate_huber_vs_ridge() {
     );
     assert!(fills_ridge > 10, "ridge quoting never engaged");
     assert!(fills_huber > 10, "huber quoting never engaged");
-    // CONTROL CHECK: the Ridge α2 path must still reproduce the POST-FIX
-    // re-measured gate numbers exactly (2026-12-12 review re-measure:
-    // pooled Sharpe −1.546 at 3-dp print precision, 597 pooled fills;
-    // the pre-fix 11.145 / 285 were artifacts of the C1 equity bug and
-    // the N3 stale-book features) — proof harness changes left the
-    // Ridge path bit-identical on the corrected stack.
-    assert_eq!(
-        fills_ridge, 597,
-        "control: post-fix Ridge α2 pooled fills changed"
-    );
-    assert!(
-        (s_ridge - (-1.546)).abs() < 5e-4,
-        "control: post-fix Ridge α2 pooled Sharpe −1.546, got {s_ridge}"
-    );
+    // CONTROL CHECK (REWORK CAMPAIGN CONTRACT — env-pinned): the Ridge
+    // α2 path must reproduce the CURRENT-campaign control numbers
+    // (DTE_CONTROL_JSON keys fills/sharpe; the current FeatureRow-v2
+    // campaign pins 581 / −0.574, measured on frozen_v07 — see the file
+    // header; the committed post-fix numbers were 597 / −1.546). Absent env → loud
+    // measure-and-print notice, no pin (numbers are being rebuilt).
+    let pin = control_pin();
+    pin.assert_fills(fills_ridge, "gate_huber_vs_ridge ridge");
+    pin.assert_sharpe(s_ridge, "gate_huber_vs_ridge ridge");
 }
 
 // --- Stage D (plan II.5, P6): P(Fill) dataset + calibration gate ---------
@@ -1951,21 +2684,25 @@ struct SymP6 {
 /// non-empty train-fit / train-calib / OOS split with both classes in
 /// each, refit determinism (bit-identical model, Δc AND probabilities),
 /// and the CONTROL CHECK — pooled α2 fill records must equal the
-/// post-fix re-measured gate number 597 (pre-fix 285 was measured on
-/// the buggy stack), proving the P6 instrumentation left quoting
-/// behavior bit-identical.
+/// CURRENT-campaign env pin (DTE_CONTROL_JSON key `fills`; the current
+/// FeatureRow-v2 campaign measures 581 on frozen_v07, the committed
+/// post-fix number was 597, pre-fix 285 was the buggy stack),
+/// proving the P6 instrumentation left quoting behavior bit-identical.
+/// Absent env → loud measure-and-print notice, no pin.
 ///
 /// ```sh
-/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/live" \
+/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+///   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
 ///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_pfill_calibration --nocapture
 /// ```
-/// (run from `crates/alpha`).
+/// (run from the workspace root; NEVER `data/live` — a recorder is
+/// writing to it).
 #[test]
-#[ignore = "P(Fill) calibration gate (P6) — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+#[ignore = "P(Fill) calibration gate (P6) — needs real archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
 fn gate_pfill_calibration() {
     let t0 = std::time::Instant::now();
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
     );
     let horizon_ms = 250;
     let wf = WfConfig {
@@ -1987,7 +2724,7 @@ fn gate_pfill_calibration() {
         // the prod α2 quoter path); ONE α2 sim pass per symbol (stage-D
         // runtime rule: extraction dominates, the sim is the only
         // per-test cost on top of it).
-        let (fold_specs, _huber_specs, _n_labeled, _events) =
+        let (fold_specs, _huber_specs, _n_labeled, _events, _mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         let offset_ms = cal_offset_ms(&files);
         let mut strat = SignalQuoter::new(
@@ -2319,14 +3056,13 @@ fn gate_pfill_calibration() {
         n_pos_test > 0 && n_pos_test < n_test,
         "both classes needed in test (AUC undefined otherwise)"
     );
-    // CONTROL CHECK: the instrumented quoter must reproduce the post-fix
-    // re-measured gate's pooled α2 fill records exactly (597; the pre-fix
-    // 285 was measured on the buggy stack — cf. `gate_huber_vs_ridge`) —
-    // proof the P6 logging left quoting behavior bit-identical.
-    assert_eq!(
-        total_fill_records, 597,
-        "control: post-fix Ridge α2 pooled fill records changed"
-    );
+    // CONTROL CHECK (REWORK CAMPAIGN CONTRACT — env-pinned): the
+    // instrumented quoter must reproduce the CURRENT-campaign control's
+    // pooled α2 fill records exactly (DTE_CONTROL_JSON key `fills`; the
+    // current FeatureRow-v2 campaign measures 581 on frozen_v07 — the
+    // committed post-fix number was 597, pre-fix 285 the buggy stack) — proof the P6 logging left quoting behavior
+    // bit-identical. Absent env → loud notice, no pin.
+    control_pin().assert_fills(total_fill_records, "gate_pfill_calibration");
 }
 
 /// Stage D (lin.rs contract): [`RidgeModel::fit_logistic_weighted`] with
@@ -2372,6 +3108,459 @@ fn fit_logistic_weighted_uniform_is_bit_identical() {
     // Determinism probe: same inputs → bit-identical model.
     let m4 = RidgeModel::fit_logistic_weighted(&x, &y01, &w, n, p, 1e-2, 50, 1e-9);
     assert_eq!(m3, m4);
+}
+
+/// REWORK WS2: capture-math unit test on a hand-built 5-second case —
+/// equity / mid / fills constructed so `capture_t` is analytically known
+/// ([`capture_series`]). Pins (a) the raw pairing (`per_second_pnl` ==
+/// the constructed equity diffs — the capture/raw index alignment), (b)
+/// the position reconstruction from fill records INCLUDING a fill exactly
+/// at a second boundary (the `ts ≤ t` inclusive rule), (c) the drift
+/// subtraction with the exact unit conversion
+/// `pos_raw · Δmid_usdt · PRICE_SCALE` (raw qty × raw price = 1e-10
+/// USDT), and (d) the mid-boundary lookups (`mid_at`) and the
+/// archive-tail miss counter. All case values are exactly representable
+/// in f64 (integers and halves), so the asserts are EXACT equality.
+#[test]
+fn capture_series_hand_built_five_second_case() {
+    // Hand case: boundaries t0..t4 = 0, 1, 2, 3, 4 s; OOS window
+    // (0 ms, 5000 ms) → equity samples at 0..4 s → 4 pairs.
+    let equity_x2: Vec<(i64, i128)> = [
+        (0, 0i128),           // eq raw-quote 0
+        (1_000_000_000, 100), // +50
+        (2_000_000_000, -60), // −80
+        (3_000_000_000, 160), // +110
+        (4_000_000_000, 40),  // −60
+    ]
+    .into_iter()
+    .collect();
+    // Fills (ts_ns, side, qty_raw): position INTO each pair start is
+    // 0, 1000, 700, 700 — the 2.0 s fill pins the inclusive boundary rule.
+    let fills = vec![
+        dte_backtester::FillRecord {
+            ts_ns: 200_000_000,
+            order_id: 1,
+            side: Side::Bid,
+            price_raw: 1_000_000, // 100.0 USDT
+            qty_raw: 1000,
+            fee_raw_quote: 0,
+            q_ahead_at_fill: 0,
+        },
+        dte_backtester::FillRecord {
+            ts_ns: 1_400_000_000,
+            order_id: 2,
+            side: Side::Ask,
+            price_raw: 1_012_000, // 101.2 USDT
+            qty_raw: 400,
+            fee_raw_quote: 0,
+            q_ahead_at_fill: 0,
+        },
+        dte_backtester::FillRecord {
+            ts_ns: 2_000_000_000, // EXACTLY at the t2 boundary
+            order_id: 3,
+            side: Side::Bid,
+            price_raw: 1_006_000, // 100.6 USDT
+            qty_raw: 100,
+            fee_raw_quote: 0,
+            q_ahead_at_fill: 0,
+        },
+        dte_backtester::FillRecord {
+            ts_ns: 3_300_000_000,
+            order_id: 4,
+            side: Side::Bid,
+            price_raw: 1_014_000, // 101.4 USDT
+            qty_raw: 600,
+            fee_raw_quote: 0,
+            q_ahead_at_fill: 0,
+        },
+    ];
+    let report = dte_backtester::SimReport {
+        fills,
+        rejects: vec![],
+        cancelled: 0,
+        cancel_after_fill: 0,
+        funding_events: 0,
+        realized_pnl_raw: 0,
+        fees_total_raw: 0,
+        funding_total_raw: 0,
+        final_position_raw: 1300,
+        equity_curve: equity_x2,
+        sharpe_x1000: 0,
+    };
+    let windows = [(0_i64, 5000_i64)];
+    let mid_rows: Vec<(i64, f64)> = vec![
+        (0, 100.0),
+        (1000, 101.0),
+        (2000, 100.5),
+        (3000, 101.5),
+        (4000, 101.0),
+    ];
+
+    // (a) raw pairing == constructed equity diffs.
+    let raw = per_second_pnl(&report, &windows);
+    assert_eq!(raw, vec![50.0, -80.0, 110.0, -60.0]);
+
+    // (b/c) capture = Δeq − pos_{t−1}·Δmid_usdt·PRICE_SCALE, analytically:
+    let expected_capture = [50.0, 4_999_920.0, -6_999_890.0, 3_499_940.0];
+    let (capture, misses, pairs) = capture_series(&report, &windows, &mid_rows, 0);
+    assert_eq!(pairs, 4);
+    assert_eq!(misses, 0, "every boundary resolves in this case");
+    assert_eq!(capture.len(), expected_capture.len());
+    for (got, want) in capture.iter().zip(expected_capture) {
+        assert_eq!(*got, want, "capture value must be exact");
+    }
+
+    // (d) mid_at lookups: at-or-after semantics + archive-tail miss.
+    assert_eq!(mid_at(&mid_rows, 1500), Some(100.5)); // first row ≥ 1500 ms
+    assert_eq!(mid_at(&mid_rows, 4000), Some(101.0));
+    assert_eq!(mid_at(&mid_rows, 4001), None); // tail → the miss counter
+
+    // A constant position between boundaries ⇒ capture == raw (zero drift
+    // on the zero-position second k0 is trivial; assert the flip side: a
+    // CONSTANT mid kills the drift term identically).
+    let flat_mid: Vec<(i64, f64)> = (0..=4000).step_by(1000).map(|t| (t, 100.0)).collect();
+    let (flat_cap, flat_miss, _) = capture_series(&report, &windows, &flat_mid, 0);
+    assert_eq!(flat_miss, 0);
+    assert_eq!(flat_cap, raw, "flat mid ⇒ zero drift ⇒ capture == raw");
+}
+
+/// REWORK WS2: TFA v1 overlay mechanics, hand-driven through
+/// `SignalQuoter::on_event` (no archive, no simulator loop — the
+/// `EventCtx` is built by hand, exactly the seams the strategy contract
+/// exposes; the simulator's `deplete` guarantees a trade event fills at
+/// most ONE side, so the position-delta sign always pins the filled
+/// side). Pins the v1 state machine end to end:
+/// * fill detection (position delta) + mark-out sign by side (bid fill
+///   with the mid at/above the fill ⇒ +, ask fill ⇒ + when mid ≤ fill);
+/// * EDGE trigger: a mark-out arrival that leaves the full window toxic
+///   arms the trigger; the next book-cadence gate call replaces the
+///   decision path (the OFF arm PLACES there — the action streams
+///   diverge exactly at the trigger) and enters a counted cooldown;
+/// * cooldown: no new placements, latency stragglers cancelled;
+/// * expiry: RESUMES normal quoting — the level-rule trap (a frozen
+///   toxic window can never recover while shut, so a level rule would
+///   chain cooldowns forever) is exactly what v1's edge semantics avoid;
+/// * the window is RETAINED across the cooldown: the next mark-out
+///   arrival re-triggers (circuit breaker, not one-way switch);
+/// * OFF arm: zero mark-outs, zero cooldowns, identical actions until
+///   the ON-arm trigger instant.
+#[test]
+fn tfa_overlay_mechanics_hand_driven() {
+    use dte_core::events::{Aggressor, BookUpdate, UpdateKind};
+    use dte_core::fixed::{Price, Qty};
+
+    // Hand ctx builder: one `on_event` call with fully scripted state.
+    fn drive(
+        strat: &mut SignalQuoter,
+        ts_ms: i64,
+        ev: &SimEvent,
+        book: &dte_core::OrderBook,
+        pos: i64,
+        orders: &[dte_backtester::OpenOrderView],
+        next_id: u64,
+    ) -> Vec<Action> {
+        let ctx = dte_backtester::EventCtx {
+            event: ev,
+            book,
+            position_raw: pos,
+            open_orders: orders,
+            sim_time_ns: ts_ms * 1_000_000,
+            next_order_id: next_id,
+        };
+        strat.on_event(&ctx)
+    }
+
+    fn upd(side: Side, price_raw: i64, qty_raw: i64) -> BookUpdate {
+        BookUpdate {
+            side,
+            price: Price::from_raw(price_raw).expect("valid price"),
+            kind: UpdateKind::Set(Qty::from_raw(qty_raw).expect("valid qty")),
+        }
+    }
+
+    fn book_at(bid_raw: i64, ask_raw: i64) -> dte_core::OrderBook {
+        let mut b = dte_core::OrderBook::new();
+        b.set_level(Side::Bid, bid_raw, 50_000).expect("bid level");
+        b.set_level(Side::Ask, ask_raw, 50_000).expect("ask level");
+        b
+    }
+
+    fn rest(id: u64, side: Side, price_raw: i64) -> dte_backtester::OpenOrderView {
+        dte_backtester::OpenOrderView {
+            order_id: id,
+            side,
+            price_raw,
+            remaining_qty_raw: QTY_PER_QUOTE_RAW,
+            q_ahead: 0,
+            placed_at_ns: 0,
+        }
+    }
+
+    fn place(side: Side, price_raw: i64) -> Action {
+        Action::PlaceLimit {
+            side,
+            price_raw,
+            qty_raw: QTY_PER_QUOTE_RAW,
+            post_only: true,
+        }
+    }
+
+    fn trade(ts_ms: i64, price_raw: i64, aggressor: Aggressor) -> SimEvent {
+        SimEvent::Trade {
+            ts_local_ns: ts_ms * 1_000_000,
+            seq: 0,
+            price: Price::from_raw(price_raw).expect("valid price"),
+            qty: Qty::from_raw(QTY_PER_QUOTE_RAW).expect("valid qty"),
+            aggressor: Some(aggressor),
+        }
+    }
+
+    fn book_ev(ts_ms: i64, bid_raw: i64, ask_raw: i64) -> SimEvent {
+        SimEvent::Book {
+            ts_local_ns: ts_ms * 1_000_000,
+            seq: 0,
+            snapshot: SnapshotKind::Replace,
+            updates: vec![
+                upd(Side::Bid, bid_raw, 50_000),
+                upd(Side::Ask, ask_raw, 50_000),
+            ],
+        }
+    }
+
+    // Intercept-only model: signal = 0.008 × mid_raw ⇒ in-band positive
+    // (bid wanted when flat; both sides wanted when long) for every mid
+    // used below — keeps the decision path deterministic and readable.
+    let n = dte_alpha::features::N_FEATURES;
+    let model = RidgeModel {
+        weights: vec![0.0; n],
+        intercept: 0.008,
+        col_mean: vec![0.0; n],
+        col_std: vec![1.0; n],
+        kind: dte_alpha::ModelKind::Ridge,
+    };
+    let folds = vec![(0_i64, i64::MAX, model.clone())];
+    let mk = |threshold: Option<f64>| {
+        SignalQuoter::new(
+            QuoterCfg {
+                tfa_markout_threshold: threshold,
+                // Small window so the case needs only a few fills.
+                tfa_markout_window: 2,
+                ..QuoterCfg::prod(2.0)
+            },
+            sym_fcfg(100), // ETH-class tick 0.01 = raw 100
+            folds.clone(),
+        )
+    };
+    let mut on = mk(Some(0.0)); // reviewer rule: mean markout < 0 = toxic
+    let mut off = mk(None);
+
+    // The shared script: (ts_ms, event, pos, orders, next_id). The ON arm
+    // is expected to act differently only where the overlay fires; the
+    // OFF arm runs the identical script.
+    let script: Vec<(i64, SimEvent, i64, Vec<dte_backtester::OpenOrderView>, u64)> = vec![
+        // e1 @0: initial quote — bid placed (positive signal, flat).
+        (0, book_ev(0, 10_000, 10_020), 0, vec![], 1),
+        // e2 @1000: bid resting, nothing to do.
+        (
+            1_000,
+            book_ev(1_000, 10_000, 10_020),
+            0,
+            vec![rest(1, Side::Bid, 10_000)],
+            2,
+        ),
+        // e3 @1100: bid #1 FILLED by a sell print (we bought @10_000).
+        (
+            1_100,
+            trade(1_100, 10_000, Aggressor::Sell),
+            5_000,
+            vec![],
+            2,
+        ),
+        // e4 @1300: markout1 (+10) matures; long + in-band ⇒ place BOTH
+        // (not yet resting — materialization is a later event).
+        (1_300, book_ev(1_300, 10_000, 10_020), 5_000, vec![], 2),
+        // e4b @1350: the two placements MATERIALIZED — post-view shows
+        // them resting (this is the prev_resting snapshot the next
+        // fill's price attribution reads).
+        (
+            1_350,
+            book_ev(1_350, 10_000, 10_020),
+            5_000,
+            vec![rest(2, Side::Bid, 10_000), rest(3, Side::Ask, 10_020)],
+            4,
+        ),
+        // e5 @1400: ask #3 FILLED by a buy print (we sold @10_020).
+        (
+            1_400,
+            trade(1_400, 10_020, Aggressor::Buy),
+            0,
+            vec![rest(2, Side::Bid, 10_000)],
+            4,
+        ),
+        // e6 @1600: markout2 (+10) matures; window [10, 10] mean +10 —
+        // FULL but healthy ⇒ no trigger.
+        (
+            1_600,
+            book_ev(1_600, 10_000, 10_020),
+            0,
+            vec![rest(2, Side::Bid, 10_000)],
+            4,
+        ),
+        // e7 @2000: mid crashed; the stale bid is externally cancelled —
+        // fresh bid placed at the new touch.
+        (2_000, book_ev(2_000, 8_000, 8_020), 0, vec![], 4),
+        // e7b @2050: bid #4 MATERIALIZED (attribution view for e8's fill).
+        (
+            2_050,
+            book_ev(2_050, 8_000, 8_020),
+            0,
+            vec![rest(4, Side::Bid, 8_000)],
+            5,
+        ),
+        // e8 @2100: bid #4 FILLED (we bought @8_000); markout3 pending,
+        // due 2200.
+        (
+            2_100,
+            trade(2_100, 8_000, Aggressor::Sell),
+            5_000,
+            vec![],
+            5,
+        ),
+        // e9 @2300: markout3 (−30) matures → window truncates to M=2:
+        // [10, −30] mean −10 < 0 ⇒ EDGE TRIGGER: cooldown entered,
+        // decision path
+        // replaced (OFF places two orders here; ON must NOT).
+        (2_300, book_ev(2_300, 7_960, 7_980), 5_000, vec![], 5),
+        // e10 @2400: inside cooldown — a latency straggler ask "lands"
+        // (a place enqueued pre-trigger materialized after it) and must
+        // be cancelled; no new placements.
+        (
+            2_400,
+            book_ev(2_400, 7_960, 7_980),
+            5_000,
+            vec![rest(5, Side::Ask, 7_980)],
+            6,
+        ),
+        // e11 @2500: still cooling, nothing resting, no actions.
+        (2_500, book_ev(2_500, 7_960, 7_980), 5_000, vec![], 6),
+        // e12 @4500: cooldown expired (4300) ⇒ RESUMED quoting: both
+        // sides placed again (window retained but not re-evaluated).
+        (4_500, book_ev(4_500, 10_000, 10_020), 5_000, vec![], 6),
+        // e12b @4550: the resumed placements MATERIALIZED (attribution
+        // view for e13's fill).
+        (
+            4_550,
+            book_ev(4_550, 10_000, 10_020),
+            5_000,
+            vec![rest(6, Side::Bid, 10_000), rest(7, Side::Ask, 10_020)],
+            8,
+        ),
+        // e13 @4600: bid #6 FILLED again (we bought @10_000); markout4
+        // pending, due 4700.
+        (
+            4_600,
+            trade(4_600, 10_000, Aggressor::Sell),
+            10_000,
+            vec![],
+            8,
+        ),
+        // e14 @4800: markout4 (−30) matures → retained window
+        // [−30, −30] (M=2 truncation) mean −30 ⇒ RE-TRIGGER (circuit
+        // breaker).
+        (4_800, book_ev(4_800, 9_960, 9_980), 10_000, vec![], 8),
+    ];
+
+    let mut on_actions: Vec<Vec<Action>> = Vec::new();
+    let mut off_actions: Vec<Vec<Action>> = Vec::new();
+    for (ts_ms, ev, pos, orders, next_id) in &script {
+        let book = match ev {
+            SimEvent::Book { .. } => {
+                // Rebuild the ctx book from the event's levels (the sim
+                // would have applied it before calling the strategy).
+                let SimEvent::Book { updates, .. } = ev else {
+                    unreachable!()
+                };
+                let mut b = dte_core::OrderBook::new();
+                for u in updates {
+                    match u.kind {
+                        UpdateKind::Set(q) => {
+                            b.set_level(u.side, u.price.raw(), q.raw()).expect("level");
+                        }
+                        UpdateKind::Add(q) => {
+                            b.add_delta(u.side, u.price.raw(), q.raw()).expect("level");
+                        }
+                    }
+                }
+                b
+            }
+            // Trades do not change the book the strategy sees mid-quote —
+            // reuse the base book (the script's due times never mature a
+            // mark-out on a trade step; the surrounding book steps carry
+            // the mark mids).
+            _ => book_at(10_000, 10_020),
+        };
+        on_actions.push(drive(&mut on, *ts_ms, ev, &book, *pos, orders, *next_id));
+        off_actions.push(drive(&mut off, *ts_ms, ev, &book, *pos, orders, *next_id));
+    }
+
+    use Action::Cancel;
+    // Trade-cadence steps: no actions on either arm.
+    for i in [2usize, 5, 9, 15] {
+        assert_eq!(on_actions[i], vec![], "trade step {i}");
+        assert_eq!(off_actions[i], vec![], "trade step {i}");
+    }
+    // e1: initial bid place (identical arms).
+    assert_eq!(on_actions[0], vec![place(Side::Bid, 10_000)]);
+    // e2: resting — no actions.
+    assert_eq!(on_actions[1], vec![]);
+    // e4: both sides placed, identical arms.
+    assert_eq!(
+        on_actions[3],
+        vec![place(Side::Bid, 10_000), place(Side::Ask, 10_020)]
+    );
+    // e4b/e6/e7b/e12b: quiet book steps (e6 = healthy full window ⇒ no
+    // trigger).
+    for i in [4usize, 6, 8, 14] {
+        assert_eq!(on_actions[i], vec![], "quiet step {i}");
+    }
+    // e7: crash requote, identical arms.
+    assert_eq!(on_actions[7], vec![place(Side::Bid, 8_000)]);
+    // e9 — THE DIVERGENCE: ON cancels-and-cools (no resting orders here,
+    // so the cancel list is empty and the decision path is suppressed),
+    // OFF places both sides (bid then ask).
+    assert_eq!(on_actions[10], vec![], "ON must not place on the trigger");
+    assert_eq!(
+        off_actions[10],
+        vec![place(Side::Bid, 7_960), place(Side::Ask, 7_980)]
+    );
+    // e10: inside cooldown — the straggler is cancelled, nothing placed.
+    assert_eq!(on_actions[11], vec![Cancel { order_id: 5 }]);
+    // e11: still cooling — no actions.
+    assert_eq!(on_actions[12], vec![]);
+    // e12: RESUMED after cooldown — both sides placed again.
+    assert_eq!(
+        on_actions[13],
+        vec![place(Side::Bid, 10_000), place(Side::Ask, 10_020)]
+    );
+    // e14: retained window re-triggers — cooldown #2, no placements.
+    assert_eq!(on_actions[16], vec![]);
+    // Identical arms up to (not including) the trigger step.
+    assert_eq!(
+        off_actions[..10],
+        on_actions[..10],
+        "OFF ≡ ON before the trigger"
+    );
+
+    // Telemetry: ON recorded 4 mark-outs and 2 cooldown entries; the
+    // final retained-window mean is −10. OFF recorded NOTHING (dead
+    // path) and zero cooldowns.
+    let relaxed = std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(on.tele.tfa_markouts.load(relaxed), 4);
+    assert_eq!(on.tele.tfa_cooldowns.load(relaxed), 2);
+    let last_mean = f64::from_bits(on.tele.tfa_last_mean_bits.load(relaxed));
+    assert_eq!(last_mean, -30.0, "M=2 window truncates to [−30, −30]");
+    assert_eq!(off.tele.tfa_markouts.load(relaxed), 0, "OFF dead path");
+    assert_eq!(off.tele.tfa_cooldowns.load(relaxed), 0);
 }
 
 // --- SIM HONESTY (rework plan §4): random-signal control ------------------
@@ -2421,11 +3610,11 @@ fn shuffled_y(y: &[f64], seed: u64) -> Vec<f64> {
 /// noise and every downstream number is untrustworthy (the 2026-12-11
 /// +11.145 taught us why).
 #[test]
-#[ignore = "SIM HONESTY — needs real archive: DTE_ARCHIVE_DIR=<data/live abs path>"]
+#[ignore = "SIM HONESTY — needs real archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
 fn gate_random_signal_control() {
     let t0 = std::time::Instant::now();
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
     );
     let horizon_ms = 250;
     let wf = WfConfig {
@@ -2437,6 +3626,10 @@ fn gate_random_signal_control() {
     let sim_cfg = SimConfig::default();
     let mut pooled_noise: Vec<f64> = Vec::new();
     let mut pooled_base: Vec<f64> = Vec::new();
+    // REWORK WS2: pooled CAPTURE series of the noise run (primary metric —
+    // the position-neutral instrument this test's drift decomposition
+    // asked for).
+    let mut pooled_cap_noise: Vec<f64> = Vec::new();
     let mut fills_noise = 0usize;
     // Per-symbol trend-drift decomposition (sym, drift_usd, pnl_usd).
     let mut drift_rows: Vec<(String, f64, f64)> = Vec::new();
@@ -2446,6 +3639,8 @@ fn gate_random_signal_control() {
         let files = sym_files(&root, sym_dir);
         let fcfg = sym_fcfg(tick_raw);
         let extraction = extract_archive(&files, &fcfg).expect("archive extraction");
+        // REWORK WS2: full-archive mid series for the capture metric.
+        let mid_rows: Vec<(i64, f64)> = extraction.rows.iter().map(|r| (r.ts_ms, r.mid)).collect();
         let labeled = label_rows(&extraction.rows, horizon_ms);
         assert!(labeled.len() > 10_000, "{sym_dir}: too few labeled rows");
         let folds = purged_walk_forward(&labeled, wf);
@@ -2502,15 +3697,24 @@ fn gate_random_signal_control() {
             .sum();
         let series_noise = per_second_pnl(&rep, &windows);
         let series_base = per_second_pnl(&rep_base, &windows);
+        // REWORK WS2: capture series of the noise run (position-neutral —
+        // the trend-drift-free Sharpe this test's decomposition needs).
+        let (cap_noise, miss_cap, pairs_cap) = capture_series(&rep, &windows, &mid_rows, offset_ms);
         let n = series_noise.len().min(series_base.len());
         assert!(n > 0, "{sym_dir}: empty per-second series");
+        assert_eq!(cap_noise.len(), series_noise.len(), "capture/raw alignment");
         pooled_noise.extend_from_slice(&series_noise[..n]);
         pooled_base.extend_from_slice(&series_base[..n]);
+        pooled_cap_noise.extend_from_slice(&cap_noise[..n]);
         fills_noise += rep.fills.len();
         println!(
-            "  noise: fills={}, sharpe={:.3}; base: sharpe={:.3}; t={:?}",
+            "  noise: fills={}, raw sharpe={:.3}, CAPTURE sharpe={:.3} (cap maxDD {:.4}$; mid coverage {}/{} pairs); base: sharpe={:.3}; t={:?}",
             rep.fills.len(),
             sharpe(&series_noise[..n]),
+            sharpe(&cap_noise[..n]),
+            max_drawdown(&cap_noise[..n]) / RAW_QUOTE_PER_USDT,
+            pairs_cap - miss_cap,
+            pairs_cap,
             sharpe(&series_base[..n]),
             t0.elapsed()
         );
@@ -2529,8 +3733,14 @@ fn gate_random_signal_control() {
 
     let s_noise = sharpe(&pooled_noise);
     let p = block_bootstrap_pvalue(&pooled_noise, &pooled_base, 60, 2000, 0xD7E);
+    // REWORK WS2: pooled capture statistics of the noise run.
+    let cs_noise = sharpe(&pooled_cap_noise);
+    let cdd_noise = max_drawdown(&pooled_cap_noise);
     println!("=== SIM HONESTY (random-signal control, pooled 3 symbols) ===");
-    println!("noise α2: sharpe={s_noise:.3} fills={fills_noise}");
+    println!(
+        "noise α2: raw sharpe={s_noise:.3} CAPTURE sharpe={cs_noise:.3} (capture maxDD {:.4}$) fills={fills_noise}",
+        cdd_noise / RAW_QUOTE_PER_USDT
+    );
     println!("bootstrap p(noise ≤ base) = {p:.4}");
     // Trend-drift decomposition: an inventory-holding strategy on a
     // trending window collects directional drift WITHOUT any sim bug —
@@ -2540,8 +3750,9 @@ fn gate_random_signal_control() {
     // terminal books — the simulator punishes noise correctly there).
     // The honest honesty criterion is therefore the bootstrap p (is
     // noise significantly profitable?) — the |Sharpe| tripwire would
-    // conflate a market property with a bug. A position-NEUTRAL capture
-    // Sharpe is the proper instrument and is a rework-plan item.
+    // conflate a market property with a bug. The position-NEUTRAL capture
+    // Sharpe (rework WS2's primary metric) is now printed alongside the
+    // raw numbers above and makes the trend share directly visible.
     println!("drift decomposition (per symbol):");
     for (sym, drift_usd, pnl_usd) in &drift_rows {
         println!(
@@ -2602,6 +3813,7 @@ fn gate_random_signal_control() {
 //
 // ```sh
 // DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+//   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
 //   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_pfill_audit --nocapture
 // ```
 // (run from the workspace root; the LIVE archive `data/live` must NOT be
@@ -3343,13 +4555,16 @@ fn audit_print_pcts(name: &str, vals: &[i64]) {
 /// feature reconstruction, then the three probes (temporal integrity
 /// pre/at/post refits, feature ablation, label/sim-mechanics sanity).
 /// All verdicts PRINTED; mechanical asserts guard dataset identity (fill
-/// records == 597) and the Test-1(a) integrity properties.
+/// records == the `DTE_CONTROL_JSON` `fills` env pin — the current
+/// FeatureRow-v2 campaign measures 581; absent env → loud
+/// measure-and-print notice) and the
+/// Test-1(a) integrity properties.
 #[test]
 #[ignore = "P(Fill) LEAKAGE AUDIT — needs the FROZEN archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
 fn gate_pfill_audit() {
     let t0 = std::time::Instant::now();
     let root = std::path::PathBuf::from(
-        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/live".into()),
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
     );
     let horizon_ms = 250;
     let wf = WfConfig {
@@ -3481,7 +4696,7 @@ fn gate_pfill_audit() {
 
     println!("=== P(FILL) LEAKAGE AUDIT (frozen snapshot, pooled 3 symbols, prod α2) ===");
     println!(
-        "placements={} fill_records={} (control: 597 — dataset identity pin) t={:?}",
+        "placements={} fill_records={} (dataset-identity pin = DTE_CONTROL_JSON `fills`; the audited 0.826 measured 597 post-fix) t={:?}",
         total_placements,
         total_fill_records,
         t0.elapsed()
@@ -3893,7 +5108,7 @@ fn gate_pfill_audit() {
         );
     }
     println!(
-        "control: pooled fill records = {total_fill_records} (pinned 597 — dataset identity with the audited 0.826), t={:?}",
+        "control: pooled fill records = {total_fill_records} (env-pinned per campaign — the audited 0.826/ECE-0.0289 dataset measured 597 on the post-fix stack), t={:?}",
         t0.elapsed()
     );
 
@@ -3902,14 +5117,276 @@ fn gate_pfill_audit() {
     // deviation means the audit is describing a different dataset), plus
     // dataset sanity. The Test-1(a)/3(b) integrity asserts live in
     // `audit_build_records` and have already held by reaching this line.
-    assert_eq!(
-        total_fill_records, 597,
-        "control: pooled fill records changed — the audit is not auditing the 0.826 dataset"
-    );
+    // REWORK CAMPAIGN CONTRACT: the identity pin is env-carried
+    // (DTE_CONTROL_JSON key `fills`; FeatureRow-v2 campaign measures 581,
+    // committed post-fix number was 597) —
+    // absent env → loud measure-and-print notice, no pin.
+    control_pin().assert_fills(total_fill_records, "gate_pfill_audit");
     assert!(n_recs > 0, "empty audit dataset");
     assert!(
         pooled_counts[P6Class::Filled as usize] > 0
             && pooled_counts[P6Class::CancelBeforeTouch as usize] > 0,
         "audit dataset needs both modeled classes"
     );
+}
+
+// --- REWORK WORKSTREAM 2: TFA (Toxic Flow Avoidance) A/B -------------------
+
+/// One gate_tfa_ab table row: per-symbol or pooled metrics of ONE arm.
+struct TfaRow {
+    arm: &'static str,
+    sym: String,
+    /// Raw per-second OOS series (existing convention).
+    raw: Vec<f64>,
+    /// Position-neutral CAPTURE series ([`capture_series`] — primary).
+    cap: Vec<f64>,
+    fills: usize,
+    cooldowns: i64,
+    markouts: i64,
+}
+
+impl TfaRow {
+    fn print_row(&self, last_mean: Option<f64>) {
+        println!(
+            "{:<5} {:<6} {:>9.3} {:>9.3} {:>12.4} {:>12.4} {:>7} {:>9} {:>9} {:>9}",
+            self.arm,
+            self.sym,
+            sharpe(&self.raw),
+            sharpe(&self.cap),
+            max_drawdown(&self.raw) / RAW_QUOTE_PER_USDT,
+            max_drawdown(&self.cap) / RAW_QUOTE_PER_USDT,
+            self.fills,
+            self.cooldowns,
+            self.markouts,
+            match last_mean {
+                Some(m) => format!("{m:.4}"),
+                None => "-".to_string(),
+            },
+        );
+    }
+}
+
+/// TFA (Toxic Flow Avoidance) v1 A/B measurement (REWORK WORKSTREAM 2):
+/// the prod α2 config with the REAL ridge-fold models, TFA OFF vs ON, on
+/// the FROZEN snapshot. This measures the RISK OVERLAY, not the signal —
+/// the same folds/models feed both arms, so every delta is the overlay's.
+///
+/// Arms:
+/// * `OFF` — [`QuoterCfg::prod`] verbatim (TFA `None`): the committed
+///   control path. Mechanical asserts pin it: (a) a per-symbol rerun
+///   determinism probe (bit-identical `SimReport`), (b) pooled fills /
+///   Sharpe == the `DTE_CONTROL_JSON` control (fills 581 / Sharpe
+///   −0.574, measured on frozen_v07 for the FeatureRow-v2 campaign;
+///   absent env → loud measure-and-print notice, no pin) — the TFA-OFF
+///   path must remain
+///   bit-identical to the pre-TFA control.
+/// * `ON` — the same config with `tfa_markout_threshold = Some(0.0)` (the
+///   reviewer's "mark_out < 0 → cancel" rule; M = 20 fill mark-outs,
+///   Δ = 100 ms, cooldown 2000 ms — the v1 defaults).
+///
+/// Per symbol AND pooled (truncate-to-shortest pooling between arms): raw
+/// Sharpe, CAPTURE Sharpe (rework primary metric), raw/capture maxDD
+/// (USDT), fills, cooldown entries, recorded mark-outs, final rolling
+/// mean. Same seed/noise specs are NOT needed — both arms run the real
+/// models deterministically; the only difference is the overlay.
+///
+/// ```sh
+/// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+///   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
+///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored --nocapture gate_tfa_ab
+/// ```
+/// (run from the workspace root; NEVER `data/live` — a recorder is
+/// writing to it).
+#[test]
+#[ignore = "TFA A/B — needs the FROZEN archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
+fn gate_tfa_ab() {
+    let t0 = std::time::Instant::now();
+    // FROZEN snapshot by default — the live archive is being written to.
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
+    );
+    let pin = control_pin();
+    let horizon_ms = 250;
+    let wf = WfConfig {
+        train_rows: 60_000,
+        test_rows: 10_000,
+        embargo_ms: 500,
+        label_horizon_ms: horizon_ms,
+    };
+    let sim_cfg = SimConfig::default();
+    // ON arm: the reviewer-rule threshold 0.0 + the v1 defaults.
+    let on_cfg = QuoterCfg {
+        tfa_markout_threshold: Some(0.0),
+        ..QuoterCfg::prod(2.0)
+    };
+    println!(
+        "TFA v1 arm: threshold=0.0 M={} horizon={}ms cooldown={}ms",
+        on_cfg.tfa_markout_window, on_cfg.tfa_markout_horizon_ms, on_cfg.tfa_cooldown_ms
+    );
+
+    let mut rows: Vec<TfaRow> = Vec::new();
+
+    for (sym_dir, tick_raw) in SYMBOLS {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        let (fold_specs, _huber_specs, _n_labeled, _events, mid_rows) =
+            extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
+        let windows: Vec<(i64, i64)> = fold_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let offset_ms = cal_offset_ms(&files);
+        let mk = |cfg: QuoterCfg| {
+            SignalQuoter::new(
+                cfg,
+                sym_fcfg(tick_raw),
+                fold_specs
+                    .iter()
+                    .map(|(s, e, m)| (s + offset_ms, e + offset_ms, m.clone()))
+                    .collect(),
+            )
+        };
+        let run = |cfg: QuoterCfg| -> (dte_backtester::SimReport, std::sync::Arc<Tele>) {
+            let mut s = mk(cfg);
+            let report = dte_backtester::run_archive(&files, &mut s, &sim_cfg).expect("sim runs");
+            let tele = s.tele.clone();
+            (report, tele)
+        };
+
+        // OFF arm — the committed control path, run TWICE: the second run
+        // is the determinism probe (bit-identical report).
+        let (rep_off, tele_off) = run(QuoterCfg::prod(2.0));
+        let (rep_off2, _) = run(QuoterCfg::prod(2.0));
+        assert_eq!(
+            rep_off, rep_off2,
+            "{sym_dir}: TFA-OFF determinism probe failed (rerun diverged)"
+        );
+        let off_markouts = tele_off
+            .tfa_markouts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            off_markouts, 0,
+            "{sym_dir}: OFF arm must record no mark-outs (TFA dead path)"
+        );
+
+        // ON arm.
+        let (rep_on, tele_on) = run(on_cfg.clone());
+        let on_markouts = tele_on
+            .tfa_markouts
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let on_cooldowns = tele_on
+            .tfa_cooldowns
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let on_mean = if on_markouts > 0 {
+            f64::from_bits(
+                tele_on
+                    .tfa_last_mean_bits
+                    .load(std::sync::atomic::Ordering::Relaxed),
+            )
+        } else {
+            f64::NAN
+        };
+        println!(
+            "  OFF: fills={} fees={}; ON: fills={} fees={} cooldowns={on_cooldowns} markouts={on_markouts} lastMean={on_mean:.4} (ON cancelled={}, t={:?})",
+            rep_off.fills.len(),
+            rep_off.fees_total_raw,
+            rep_on.fills.len(),
+            rep_on.fees_total_raw,
+            rep_on.cancelled,
+            t0.elapsed()
+        );
+
+        // Series: raw + capture per arm (aligned index-for-index).
+        let raw_off = per_second_pnl(&rep_off, &windows);
+        let raw_on = per_second_pnl(&rep_on, &windows);
+        let (cap_off, miss_off, pairs_off) =
+            capture_series(&rep_off, &windows, &mid_rows, offset_ms);
+        let (cap_on, miss_on, pairs_on) = capture_series(&rep_on, &windows, &mid_rows, offset_ms);
+        assert_eq!(cap_off.len(), raw_off.len(), "capture/raw alignment");
+        assert_eq!(cap_on.len(), raw_on.len(), "capture/raw alignment");
+        println!(
+            "  capture mid coverage: OFF {}/{} pairs, ON {}/{} pairs",
+            pairs_off - miss_off,
+            pairs_off,
+            pairs_on - miss_on,
+            pairs_on,
+        );
+        rows.push(TfaRow {
+            arm: "OFF",
+            sym: sym_dir.to_string(),
+            raw: raw_off,
+            cap: cap_off,
+            fills: rep_off.fills.len(),
+            cooldowns: 0,
+            markouts: 0,
+        });
+        rows.push(TfaRow {
+            arm: "ON",
+            sym: sym_dir.to_string(),
+            raw: raw_on,
+            cap: cap_on,
+            fills: rep_on.fills.len(),
+            cooldowns: on_cooldowns,
+            markouts: on_markouts,
+        });
+    }
+
+    // --- pooled (3-symbol portfolio) rows, truncate-to-shortest per arm ---
+    let mut pooled_rows: Vec<TfaRow> = Vec::new();
+    for arm in ["OFF", "ON"] {
+        let arm_rows: Vec<&TfaRow> = rows.iter().filter(|r| r.arm == arm).collect();
+        let n = arm_rows.iter().map(|r| r.raw.len()).min().unwrap_or(0);
+        assert!(n > 0, "{arm}: empty pooled series");
+        let mut raw = Vec::with_capacity(n * arm_rows.len());
+        let mut cap = Vec::with_capacity(n * arm_rows.len());
+        for r in &arm_rows {
+            raw.extend_from_slice(&r.raw[..n]);
+            cap.extend_from_slice(&r.cap[..n]);
+        }
+        pooled_rows.push(TfaRow {
+            arm,
+            sym: "POOLED".to_string(),
+            raw,
+            cap,
+            fills: arm_rows.iter().map(|r| r.fills).sum(),
+            cooldowns: arm_rows.iter().map(|r| r.cooldowns).sum(),
+            markouts: arm_rows.iter().map(|r| r.markouts).sum(),
+        });
+    }
+
+    println!("=== TFA A/B (prod α2 ridge folds, frozen snapshot; OFF = control path) ===");
+    println!(
+        "{:<5} {:<6} {:>9} {:>9} {:>12} {:>12} {:>7} {:>9} {:>9}",
+        "arm", "sym", "rawSR", "capSR", "rawDD$", "capDD$", "fills", "cooldowns", "markouts"
+    );
+    for r in &rows {
+        r.print_row(None);
+    }
+    for r in &pooled_rows {
+        r.print_row(None);
+    }
+    let off_pooled = pooled_rows
+        .iter()
+        .find(|r| r.arm == "OFF")
+        .expect("pooled OFF row");
+    let on_pooled = pooled_rows
+        .iter()
+        .find(|r| r.arm == "ON")
+        .expect("pooled ON row");
+    println!(
+        "A/B deltas (ON − OFF, pooled): fills {:+} cooldowns {:+} | rawSR {:+.3} capSR {:+.3} | capDD$ {:+.4} → {:+.4}",
+        on_pooled.fills as i64 - off_pooled.fills as i64,
+        on_pooled.cooldowns - off_pooled.cooldowns,
+        sharpe(&on_pooled.raw) - sharpe(&off_pooled.raw),
+        sharpe(&on_pooled.cap) - sharpe(&off_pooled.cap),
+        max_drawdown(&off_pooled.cap) / RAW_QUOTE_PER_USDT,
+        max_drawdown(&on_pooled.cap) / RAW_QUOTE_PER_USDT,
+    );
+
+    // Mechanical asserts ONLY (the A/B verdict is the table above):
+    // both arms fill, the per-symbol determinism probes held, and the
+    // OFF path is still the campaign control (env-pinned fills/Sharpe —
+    // bit-identity with the pre-TFA harness; see the file-header
+    // campaign contract).
+    assert!(off_pooled.fills > 0, "OFF arm never filled");
+    assert!(on_pooled.fills > 0, "ON arm never filled");
+    pin.assert_fills(off_pooled.fills, "gate_tfa_ab OFF");
+    pin.assert_sharpe(sharpe(&off_pooled.raw), "gate_tfa_ab OFF");
 }
