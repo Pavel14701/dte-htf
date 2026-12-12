@@ -18,7 +18,12 @@
 //! | `quantization_by_lot` | S2 truncation to whole lots (5_555 → 5_500) |
 //! | `flatten_reduces_only` | S1 Flatten quotes the opposite side only, size ≤ \|pos\| |
 //! | `signal_reversal_cancels` | S1 flip → old order cancelled, opposite side placed |
+//! | `markout_anchors_at_our_resting_price_not_the_print` | round-2 C3: maker mark-out anchors at OUR order price, not the public print |
+//! | `spread_feature_uses_the_explicit_instrument_tick` | round-2 C2: the engine consumes the explicit `FeatureConfig` tick, never a built-in default |
+//! | `ewma_sigma_is_dt_normalized_across_sampling_rates` | round-2 N4: per-ms σ² basis — identical across 10 ms / 100 ms sampling of the same path |
+//! | `book_update_burst_does_not_shrink_sigma` | round-2 N4: 10× update-frequency burst does not collapse σ² |
 
+use dte_alpha::features::FeatureConfig;
 use dte_alpha::lin::{ModelKind, RidgeModel};
 use dte_backtester::{
     run_synthetic, set_update, Action, EventCtx, OpenOrderView, SimConfig, SimEvent, Strategy,
@@ -26,7 +31,7 @@ use dte_backtester::{
 };
 use dte_core::book::Side;
 use dte_core::events::{Aggressor, BookUpdate, SnapshotKind, UpdateKind};
-use dte_core::fixed::{Price, Qty};
+use dte_core::fixed::{Price, Qty, Tick};
 use dte_core::OrderBook;
 use dte_pricing::{GlftConfig, Microprice};
 use dte_strategy::{
@@ -62,6 +67,17 @@ fn imb_model(weight: f64) -> RidgeModel {
 /// Zero model — signal stays exactly 0.0 (naive-MM path only).
 fn zero_model() -> RidgeModel {
     imb_model(0.0)
+}
+
+/// Feature config matching the gate books: the ladders below are
+/// ETH-class (tick 0.01 = raw 100, `docs/venue.md` §3). The engine takes
+/// the feature config explicitly (round-2 C2 — no silent default), so the
+/// driver pins the instrument class of its own books here.
+fn eth_features() -> FeatureConfig {
+    FeatureConfig {
+        tick: Tick::from_raw(TICK).expect("ETH tick 0.01 is valid"),
+        ..FeatureConfig::default()
+    }
 }
 
 fn set_u(side: Side, price_raw: i64, qty_raw: i64) -> BookUpdate {
@@ -139,8 +155,20 @@ impl Driver {
     /// `step_ns` controls the sim-time advance per event (the mark-out
     /// horizon is 250 ms of sim time — bigger steps age it faster).
     fn with_step(cfg: StrategyConfig, model: RidgeModel, step_ns: i64) -> Driver {
+        Driver::with_features(cfg, model, eth_features(), step_ns)
+    }
+
+    /// Full constructor with an explicit feature config (round-2 C2: the
+    /// instrument tick is a caller decision — tests that deviate from the
+    /// ETH-class ladder books must say so).
+    fn with_features(
+        cfg: StrategyConfig,
+        model: RidgeModel,
+        features: FeatureConfig,
+        step_ns: i64,
+    ) -> Driver {
         Driver {
-            strat: SignalStrategy::new(cfg, model),
+            strat: SignalStrategy::new(cfg, model, features),
             book: OrderBook::new(),
             pos: 0,
             ts: T0,
@@ -755,7 +783,8 @@ fn end_to_end_synthetic_round_trip() {
         ..SimConfig::default()
     };
     let run = |scenario: &SyntheticScenario| {
-        let mut strat = SignalStrategy::new(StrategyConfig::default(), imb_model(2e-4));
+        let mut strat =
+            SignalStrategy::new(StrategyConfig::default(), imb_model(2e-4), eth_features());
         run_synthetic(scenario.clone(), &mut strat, &cfg).expect("sim run")
     };
     let report = run(&s);
@@ -774,5 +803,172 @@ fn end_to_end_synthetic_round_trip() {
         report.fills_digest(),
         report2.fills_digest(),
         "bit-for-bit determinism"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 C3 — mark-out anchoring: a POST-ONLY maker fill executes at OUR
+// order price, so the adverse-selection mark-out must anchor there, not at
+// the public print (the print can slip past our level: slippage through it,
+// multi-level sweeps, aggressor-side prints on deeper levels). The fill
+// FACT itself stays the position delta — only the anchor changes.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn markout_anchors_at_our_resting_price_not_the_print() {
+    let cfg = StrategyConfig {
+        adverse_window: 1,
+        ..StrategyConfig::default()
+    };
+    // 300 ms steps: the event after the fill is past the 250 ms mark-out
+    // horizon, so the measurement happens on the very next book event.
+    let mut d = Driver::with_step(cfg, imb_model(2e-4), 300 * MS);
+
+    // QuoteBid: resting bid at MID − TICK.
+    d.book_event(bid_heavy());
+    assert_eq!(d.open.len(), 1, "one resting bid");
+
+    // The venue prints 1 tick THROUGH our bid (sell print at MID − 2·TICK)
+    // and fills our 5_000 bid AT OUR PRICE — the strategy sees the fill as
+    // a +5_000 position delta on that trade event.
+    d.trade_event(MID - 2 * TICK, 1_000_000, Aggressor::Sell, 5_000);
+
+    // Book back at MID: the due mark-out samples mid = MID.
+    d.book_event(balanced());
+
+    let mean = d
+        .strat
+        .adverse_mean_markout()
+        .expect("one mark-out recorded");
+    // Anchored at OUR resting bid: (MID − (MID − TICK)) × (+1) = +TICK.
+    // The print-anchored bug would read (MID − (MID − 2·TICK)) = +2·TICK.
+    assert!(
+        (mean - TICK as f64).abs() < 1e-9,
+        "mark-out must anchor at our resting bid price (MID − TICK), got {mean}, want {TICK}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 C2 — the feature config is EXPLICIT (train-serve skew guard):
+// the engine consumes the caller's instrument tick, never a built-in
+// default (docs/venue.md §3: BTC tick 0.10 = raw 1000, ETH 0.01 = raw 100
+// — a silent default skews every tick-denominated quantity 10×).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spread_feature_uses_the_explicit_instrument_tick() {
+    // BTC-class ladder: tick 1000, top-of-book spread 10_000 raw = 10
+    // ticks (a raw-100 default would read 100 ticks).
+    const BTC_TICK: i64 = 1_000;
+    let btc_features = FeatureConfig {
+        tick: Tick::from_raw(BTC_TICK).expect("BTC tick 0.10 is valid"),
+        ..FeatureConfig::default()
+    };
+    // Model reads ONLY spread_ticks: predict = w × spread_ticks. With the
+    // explicit tick: spread_ticks = 10 → signal = 20 (inside ±threshold →
+    // QuoteBoth, mirrored into the quotes). With a 10× skewed tick the
+    // signal reads 400 → clamps to +threshold = 100 in the two-sided path
+    // → the resting bid moves 80 raw units away. Same book, different
+    // orders — exactly the train-serve skew a hidden default produces.
+    let mut weights = vec![0.0; 8];
+    weights[7] = 4e-8; // spread_ticks column (FEATURE_NAMES order)
+    let spread_model = RidgeModel {
+        weights,
+        intercept: 0.0,
+        col_mean: vec![0.0; 8],
+        col_std: vec![1.0; 8],
+        kind: ModelKind::Ridge,
+    };
+    let mut d = Driver::with_features(StrategyConfig::default(), spread_model, btc_features, MS);
+    d.pos = 5_000; // inventory → the two-sided QuoteBoth path
+
+    let a = d.book_event(vec![
+        set_u(Side::Bid, MID - 5 * BTC_TICK, BALANCED_QTY),
+        set_u(Side::Ask, MID + 5 * BTC_TICK, BALANCED_QTY),
+    ]);
+    assert_eq!(d.strat.regime(), Regime::QuoteBoth);
+    // Correct tick: signal 20 → fair = mid + 20 → bid = mid + 20 − δ(500).
+    // Tick-100 skew: signal clamped to 100 → bid = mid + 100 − 500.
+    let bid = places(&a)
+        .iter()
+        .find(|(s, _, _)| *s == Side::Bid)
+        .map(|&(_, p, _)| p)
+        .expect("QuoteBoth places the bid");
+    assert_eq!(
+        bid,
+        MID + 20 - 500,
+        "spread feature must divide by the EXPLICIT instrument tick"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Round-2 N4 — the GLFT σ² EWMA is Δt-normalized onto the per-ms basis the
+// `sigma_ewma_ms` config name pins. Raw per-event mid returns shrink ∝ √Δt
+// on a diffusion path, so feeding them un-normalized made σ² collapse when
+// book-update frequency spiked — narrowing the quotes exactly during high
+// activity (backwards).
+// ---------------------------------------------------------------------------
+
+/// Feed `n` alternating-mid book events (Replace re-books around
+/// `mid ± amp`, half-width `TICK`) at the driver's current step.
+fn feed_oscillation(d: &mut Driver, mid: i64, amp: i64, n: usize) {
+    for k in 0..n {
+        let a = if k % 2 == 0 { amp } else { -amp };
+        d.rebook(mid + a - TICK, 300, mid + a + TICK, 300);
+    }
+}
+
+#[test]
+fn ewma_sigma_is_dt_normalized_across_sampling_rates() {
+    // The SAME per-ms diffusion path (identical per-ms mid volatility)
+    // sampled at 10 ms vs 100 ms steps: the per-event return scales ∝ √Δt,
+    // so after ÷√Δt normalization both EWMA streams converge to the same
+    // per-ms variance. On the raw per-event feed the two estimates differ
+    // by exactly the sampling ratio (10×) — the old behavior.
+    let amp10 = 1_000i64;
+    // 100 ms sampling of the same per-ms path: amplitude × √10.
+    let amp100 = (amp10 as f64 * 10f64.sqrt()).round() as i64;
+    let mut fast = Driver::with_step(StrategyConfig::default(), zero_model(), 10 * MS);
+    let mut slow = Driver::with_step(StrategyConfig::default(), zero_model(), 100 * MS);
+    feed_oscillation(&mut fast, MID, amp10, 1000);
+    feed_oscillation(&mut slow, MID, amp100, 1000);
+
+    let v_fast = fast.strat.sigma_ewma();
+    let v_slow = slow.strat.sigma_ewma();
+    assert!(
+        v_fast > 0.0 && v_slow > 0.0,
+        "oscillating path drives σ² > 0"
+    );
+    assert!(
+        (v_fast - v_slow).abs() <= 1e-3 * v_fast,
+        "per-ms σ² must match across sampling rates: 10 ms={v_fast:e} vs 100 ms={v_slow:e}"
+    );
+}
+
+#[test]
+fn book_update_burst_does_not_shrink_sigma() {
+    // Calm book sampled every 100 ms, then a 10× update-frequency burst
+    // carrying the SAME per-ms path (per-event amplitude ÷ √10). σ² must
+    // hold through the burst; the old per-event feed decays toward
+    // (1/√10)² ≈ 1/10 of the baseline — quotes narrowing mid-burst.
+    let amp_base = 1_000i64;
+    let mut d = Driver::with_step(StrategyConfig::default(), zero_model(), 100 * MS);
+    feed_oscillation(&mut d, MID, amp_base, 1000);
+    let sigma_base = d.strat.sigma_ewma();
+    assert!(sigma_base > 0.0, "baseline phase drives σ² > 0");
+
+    // Burst: 10 ms steps, per-event amplitude ÷ √10.
+    d.step_ns = 10 * MS;
+    let amp_burst = (amp_base as f64 / 10f64.sqrt()).round() as i64;
+    feed_oscillation(&mut d, MID, amp_burst, 1000);
+
+    let ratio = d.strat.sigma_ewma() / sigma_base;
+    assert!(
+        ratio >= 0.9,
+        "a 10× update-frequency burst must not shrink σ² (ratio {ratio})"
+    );
+    assert!(
+        ratio <= 1.1,
+        "the burst carries the same per-ms volatility — σ² must not grow either (ratio {ratio})"
     );
 }

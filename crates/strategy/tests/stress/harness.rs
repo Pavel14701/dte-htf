@@ -30,9 +30,11 @@
 //! Determinism: no wall clock, no RNG on the harness side — everything is
 //! a pure function of the scenario stream + configs.
 
+use dte_alpha::features::FeatureConfig;
 use dte_alpha::lin::{ModelKind, RidgeModel};
 use dte_backtester::{run_synthetic, Action, EventCtx, SimConfig, SimReport, Strategy};
 use dte_core::book::Side;
+use dte_core::fixed::Tick;
 use dte_risk::{
     check_drawdown, check_place, DrawdownStatus, KillSwitch, LimitViolation, PositionLimits,
 };
@@ -81,6 +83,18 @@ pub fn prod_like_model() -> RidgeModel {
         col_mean: vec![0.0; 8],
         col_std: vec![1.0; 8],
         kind: ModelKind::Ridge,
+    }
+}
+
+/// Explicit feature config of the stress book: the scenario generators
+/// are BTC-perp-like (`dte-backtester::scenarios`: price 100_000.0, tick
+/// 0.1 = raw 1000, `docs/venue.md` §3) — the instrument tick is stated
+/// here, never a placeholder default (round-2 C2, train-serve parity).
+#[must_use]
+pub fn stress_features() -> FeatureConfig {
+    FeatureConfig {
+        tick: Tick::from_raw(1_000).expect("BTC tick 0.10 is valid"),
+        ..FeatureConfig::default()
     }
 }
 
@@ -196,7 +210,7 @@ impl SessionHarness {
     #[must_use]
     pub fn new(gap_windows: Vec<(i64, i64)>) -> SessionHarness {
         SessionHarness {
-            inner: SignalStrategy::new(prod_config(), prod_like_model()),
+            inner: SignalStrategy::new(prod_config(), prod_like_model(), stress_features()),
             limits: PositionLimits::default(),
             gap_windows,
             last_ref: None,

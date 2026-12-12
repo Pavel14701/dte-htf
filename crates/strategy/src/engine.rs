@@ -115,12 +115,27 @@ struct TouchSample {
 /// One fill awaiting its mark-out measurement (FIFO by due time).
 #[derive(Copy, Clone, Debug)]
 struct PendingMarkout {
-    /// Execution price (raw).
+    /// Execution price (raw) — OUR resting order's price (the strategy
+    /// trades post-only limits; a maker fill executes at our limit, see
+    /// [`SignalStrategy::attribute_fill_price`]).
     fill_price_raw: i64,
     /// `+1.0` bought / `−1.0` sold.
     side_sign: f64,
     /// Sim time (ns) at which `mid_{t+Δ}` may be sampled.
     due_ns: i64,
+}
+
+/// One mirrored resting order (fill-attribution identity): the pre-event
+/// truth for the position-delta diff, because `EventCtx::open_orders` is
+/// post-materialization — an order this event fully filled is already
+/// gone from the view when the strategy sees the fill.
+#[derive(Copy, Clone, Debug)]
+struct MirroredOrder {
+    order_id: u64,
+    side: Side,
+    price_raw: i64,
+    /// Remaining qty at mirror time (the shrink-detection baseline).
+    remaining_qty_raw: i64,
 }
 
 /// Desired resting order for one side of the current cycle.
@@ -159,8 +174,14 @@ pub struct SignalStrategy {
     signal_raw: f64,
     /// Previous row mid (price units) — the EWMA return input.
     prev_mid: Option<f64>,
+    /// Previous emitted-row ts (exchange ms) — the EWMA Δt normalizer.
+    prev_row_ts_ms: Option<i64>,
     /// Position seen at the previous event (fill detection).
     last_pos_raw: i64,
+    /// Resting-order mirror as of the END of the last processed event
+    /// (refreshed from `ctx.open_orders` on every event; the fill
+    /// attribution diff's pre-event side — see [`MirroredOrder`]).
+    resting_mirror: Vec<MirroredOrder>,
     pending: VecDeque<PendingMarkout>,
     /// Reused extractor output buffer (one row per book event at most).
     rows: Vec<FeatureRow>,
@@ -189,9 +210,23 @@ impl core::fmt::Debug for SignalStrategy {
 }
 
 impl SignalStrategy {
-    /// Build the strategy over `model` (8-feature dte-alpha [`RidgeModel`]).
+    /// Build the strategy over `model` (8-feature dte-alpha [`RidgeModel`])
+    /// with the **explicit** feature config `feature_cfg` — the instrument
+    /// tick and window layout the streaming extractor consumes.
+    ///
+    /// Train-serve parity by construction: the SAME [`FeatureConfig`] must
+    /// have produced the model's training rows (the extractor passes the
+    /// config on every call, research and live share one code path). There
+    /// is deliberately **no default**: a silent default tick (ETH-class
+    /// 0.01 = raw 100) skews `spread_ticks` 10× on a BTC-class instrument
+    /// (tick 0.10 = raw 1000, `docs/venue.md` §3) and misplaces every
+    /// tick-denominated quantity downstream.
     #[must_use]
-    pub fn new(cfg: StrategyConfig, model: RidgeModel) -> SignalStrategy {
+    pub fn new(
+        cfg: StrategyConfig,
+        model: RidgeModel,
+        feature_cfg: FeatureConfig,
+    ) -> SignalStrategy {
         let adverse_cfg = AdverseCorrection {
             window: cfg.adverse_window.max(1),
             // Strictly-negative mean widens; the mean crossing back above 0
@@ -213,13 +248,15 @@ impl SignalStrategy {
             cfg,
             model,
             extractor: FeatureExtractor::new(),
-            feat_cfg: FeatureConfig::default(),
+            feat_cfg: feature_cfg,
             ewma: EwmaVariance::new(EWMA_ALPHA),
             micro_cfg: MicropriceConfig::default(),
             regime: Regime::Flat,
             signal_raw: 0.0,
             prev_mid: None,
+            prev_row_ts_ms: None,
             last_pos_raw: 0,
+            resting_mirror: Vec::new(),
             pending: VecDeque::new(),
             rows: Vec::with_capacity(1),
             pfill_model: None,
@@ -231,7 +268,7 @@ impl SignalStrategy {
     /// Attach the calibrated P(Fill) model (Stage I). `None` (the default)
     /// or the `pfill_sizing.enabled = false` config flag both leave the
     /// engine bit-identical to the legacy sizing. Chain after [`new`]:
-    /// `SignalStrategy::new(cfg, model).with_pfill_model(Some(pfill))`.
+    /// `SignalStrategy::new(cfg, model, feature_cfg).with_pfill_model(Some(pfill))`.
     #[must_use]
     pub fn with_pfill_model(mut self, model: Option<PFillModel>) -> SignalStrategy {
         self.pfill_model = model;
@@ -262,6 +299,14 @@ impl SignalStrategy {
     #[must_use]
     pub fn adverse_mean_markout(&self) -> Option<f64> {
         self.adverse.mean_markout()
+    }
+
+    /// Current EWMA variance estimate fed to GLFT (per-ms mid-return
+    /// basis, see the σ² update in [`Strategy::on_event`]) —
+    /// calibration/observability seam.
+    #[must_use]
+    pub const fn sigma_ewma(&self) -> f64 {
+        self.ewma.value()
     }
 
     /// Whether the adverse-selection widening is active
@@ -315,13 +360,28 @@ impl SignalStrategy {
         // S3: fraction × price_raw × α = predicted move in raw units.
         let mid_raw = mid_x2_raw as f64 / 2.0;
         self.signal_raw = signal * mid_raw * self.cfg.alpha;
-        // GLFT σ²: EWMA variance of per-event mid returns.
+        // GLFT σ²: EWMA variance of mid returns, Δt-normalized onto the
+        // **per-ms basis** the GLFT config name `sigma_ewma_ms` pins.
+        // Raw per-event returns shrink ∝ √Δt on a diffusion path, so an
+        // update-frequency burst (same market vol, more book events) would
+        // collapse σ² and narrow the quotes exactly during high activity —
+        // backwards. Dividing by √Δt_ms puts every update on the per-ms
+        // basis: σ² ≈ Var[1-ms mid return]; `glft_quotes` consumes the
+        // same return² units as before, only the basis is now pinned.
+        // (Decay stays per-update — a model parameter, `EWMA_ALPHA`.) Δt ≤
+        // 0 (same-ms rows / non-monotone ts) clamps to 1 ms — a same-ms
+        // return IS a 1-ms path sample; deterministic and total.
         let ret = match self.prev_mid {
             Some(prev) if prev > 0.0 => (row.mid - prev) / prev,
             _ => 0.0,
         };
+        let dt_ms = match self.prev_row_ts_ms {
+            Some(prev_ts) => (row.ts_ms - prev_ts).max(1),
+            None => 1,
+        };
         self.prev_mid = Some(row.mid);
-        let _ = self.ewma.update(ret);
+        self.prev_row_ts_ms = Some(row.ts_ms);
+        let _ = self.ewma.update(ret / (dt_ms as f64).sqrt());
     }
 
     /// Sample matured mark-outs against the current mid (P5: the caller
@@ -344,6 +404,121 @@ impl SignalStrategy {
             let markout = (mid_raw - head.fill_price_raw as f64) * head.side_sign;
             self.adverse.record_fill_markout(markout);
         }
+    }
+
+    // --- Mark-out anchoring: fill-price attribution (round-2 C3). -------
+    // The strategy trades POST-ONLY limits: a maker fill executes at OUR
+    // order price, not the public print — the print can slip past our
+    // level (slippage through it, multi-level sweeps, aggressor prints on
+    // deeper levels). The fill FACT is the position delta on a trade
+    // event; only the PRICE anchor is attributed here.
+
+    /// Price to anchor a detected own fill's mark-out at.
+    ///
+    /// `fill_side` — the side of our resting orders implicated by the
+    /// position delta direction (buy fill → Bid, sell fill → Ask);
+    /// `trade_price_raw` — the public print; `current` — the open-order
+    /// view as of this event (post-materialization: fully filled orders
+    /// are already retired from it, which is why the pre-event
+    /// [`Self::resting_mirror`] diff is needed at all).
+    ///
+    /// Attribution rules, in order (documented contract):
+    /// 1. **Print-price match (FIFO)** — the earliest tracked resting
+    ///    order on the fill side priced exactly at the public print. The
+    ///    venue depletion model fills exactly the orders resting at the
+    ///    print price, so every simulator-driven run anchors here — at
+    ///    our own order price, which coincides with the print.
+    /// 2. **Fill-consumed order (FIFO)** — otherwise the earliest tracked
+    ///    order on the fill side that this event consumed: it vanished
+    ///    from the current view (full fill) or its remaining qty shrank
+    ///    (partial fill). Multi-level partial fills attribute FIFO at the
+    ///    touch — venue sweeps consume the earliest-placed order first,
+    ///    and one per-event net position delta records ONE mark-out whose
+    ///    anchor is that first consumed order.
+    /// 3. **Best-touch fallback** — otherwise the best resting order on
+    ///    the fill side (a buy anchors at the highest resting bid, a sell
+    ///    at the lowest resting ask): covers drivers that keep filled
+    ///    orders in the view, and prints that filled us while resting
+    ///    elsewhere on the side.
+    /// 4. **`None`** — nothing tracked on the fill side (an externally
+    ///    managed fill, e.g. after a strategy restart): the caller falls
+    ///    back to the public print — the documented last resort, and the
+    ///    only case where the legacy anchor survives.
+    fn attribute_fill_price(
+        &self,
+        fill_side: Side,
+        trade_price_raw: i64,
+        current: &[OpenOrderView],
+    ) -> Option<i64> {
+        // Tracked candidates on the fill side, in placement order: the
+        // mirror (pre-event view) first; orders placed since (new ids)
+        // join at the back — placement order == id order in the sim.
+        let mut tracked: Vec<(MirroredOrder, Option<i64>)> = self
+            .resting_mirror
+            .iter()
+            .filter(|o| o.side == fill_side)
+            .map(|&o| (o, Some(o.remaining_qty_raw)))
+            .collect();
+        for o in current.iter().filter(|o| o.side == fill_side) {
+            if !tracked.iter().any(|(m, _)| m.order_id == o.order_id) {
+                // No pre-event baseline → shrink detection inapplicable
+                // (`None`); only the print-price rule can match it.
+                tracked.push((
+                    MirroredOrder {
+                        order_id: o.order_id,
+                        side: o.side,
+                        price_raw: o.price_raw,
+                        remaining_qty_raw: o.remaining_qty_raw,
+                    },
+                    None,
+                ));
+            }
+        }
+        // Rule 1 — print-price match (FIFO).
+        if let Some(&(m, _)) = tracked
+            .iter()
+            .find(|&(m, _)| m.price_raw == trade_price_raw)
+        {
+            return Some(m.price_raw);
+        }
+        // Rule 2 — consumed by this event: vanished or shrunk (FIFO).
+        // A mirror order that merely vanished could also have been
+        // cancelled, but rule 2 is only reachable when rule 1 missed —
+        // outside the sim's depletion model, where FIFO-at-the-touch is
+        // the documented best-effort rule.
+        for (m, pre_remaining) in &tracked {
+            let consumed = match current.iter().find(|o| o.order_id == m.order_id) {
+                None => pre_remaining.is_some(),
+                Some(o) => pre_remaining.is_some_and(|pre| o.remaining_qty_raw < pre),
+            };
+            if consumed {
+                return Some(m.price_raw);
+            }
+        }
+        // Rule 3 — best touch on the fill side.
+        let prices = current
+            .iter()
+            .filter(|o| o.side == fill_side)
+            .map(|o| o.price_raw);
+        match fill_side {
+            Side::Bid => prices.max(),
+            Side::Ask => prices.min(),
+        }
+    }
+
+    /// Refresh the resting-order mirror from the current view (the
+    /// post-materialization truth of this event; actions returned now
+    /// enter the view — and the mirror — when they materialize later).
+    fn refresh_resting_mirror(&mut self, current: &[OpenOrderView]) {
+        self.resting_mirror = current
+            .iter()
+            .map(|o| MirroredOrder {
+                order_id: o.order_id,
+                side: o.side,
+                price_raw: o.price_raw,
+                remaining_qty_raw: o.remaining_qty_raw,
+            })
+            .collect();
     }
 
     // --- Stage I: P(Fill)-scaled sizing (active only when the config
@@ -854,17 +1029,28 @@ impl Strategy for SignalStrategy {
 
         // (3) Fill detection: the simulator moves position only on trade
         // events, so a position delta here is exactly this event's fill.
+        // The PRICE anchor is attributed to OUR resting order (post-only
+        // maker fills execute at our limit — see [`attribute_fill_price`]);
+        // the public print is the documented last-resort anchor only when
+        // nothing is tracked on the fill side.
         if let SimEvent::Trade { price, .. } = ctx.event {
             let fill = ctx.position_raw - self.last_pos_raw;
             if fill != 0 {
+                let fill_side = if fill > 0 { Side::Bid } else { Side::Ask };
+                let fill_price_raw = self
+                    .attribute_fill_price(fill_side, price.raw(), ctx.open_orders)
+                    .unwrap_or_else(|| price.raw());
                 self.pending.push_back(PendingMarkout {
-                    fill_price_raw: price.raw(),
+                    fill_price_raw,
                     side_sign: if fill > 0 { 1.0 } else { -1.0 },
                     due_ns: ctx.sim_time_ns.saturating_add(MARKOUT_HORIZON_NS),
                 });
             }
         }
         self.last_pos_raw = ctx.position_raw;
+        // Mirror refresh: after the attribution diff consumed the pre-event
+        // view, on EVERY event (fills are trade events and return below).
+        self.refresh_resting_mirror(ctx.open_orders);
 
         // Trades update position/mark-out state internally but never
         // trigger transitions or requotes (requote cadence = book events).

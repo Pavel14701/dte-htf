@@ -17,6 +17,7 @@
 //! | `rolling_median_recovers_after_valley` | p recovers high after the low valley → scale unclamps → qty returns to base (adaptation both directions) |
 //! | `enabled_run_is_deterministic` | same inputs → identical fills digest + equity curve across replays |
 
+use dte_alpha::features::FeatureConfig;
 use dte_alpha::lin::{ModelKind, RidgeModel};
 use dte_backtester::{
     run_synthetic, Action, EventCtx, OpenOrderView, SimConfig, SimEvent, Strategy,
@@ -24,7 +25,7 @@ use dte_backtester::{
 };
 use dte_core::book::Side;
 use dte_core::events::{Aggressor, BookUpdate, SnapshotKind, UpdateKind};
-use dte_core::fixed::{Price, Qty};
+use dte_core::fixed::{Price, Qty, Tick};
 use dte_pricing::PFillModel;
 use dte_strategy::config::PfillSizingConfig;
 use dte_strategy::{Regime, SignalStrategy, StrategyConfig};
@@ -36,6 +37,17 @@ const MS: i64 = 1_000_000;
 /// Book center (5000.0) and the ladder tick (0.01) in raw units.
 const MID: i64 = 50_000_000;
 const TICK: i64 = 100;
+
+/// Feature config matching the gate books: ETH-class ladder (tick 0.01 =
+/// raw 100, `docs/venue.md` §3). The engine takes the feature config
+/// explicitly (round-2 C2 — no silent default), so the driver pins the
+/// instrument class of its own books here.
+fn eth_features() -> FeatureConfig {
+    FeatureConfig {
+        tick: Tick::from_raw(TICK).expect("ETH tick 0.01 is valid"),
+        ..FeatureConfig::default()
+    }
+}
 /// Bid-side top quantity of the signal-heavy book (raw qty, 1e-6 scale).
 const BID_HEAVY_QTY: i64 = 900_000;
 const ASK_HEAVY_QTY: i64 = 100_000;
@@ -149,7 +161,7 @@ impl Driver {
         step_ns: i64,
     ) -> Driver {
         Driver {
-            strat: SignalStrategy::new(cfg, signal).with_pfill_model(pfill),
+            strat: SignalStrategy::new(cfg, signal, eth_features()).with_pfill_model(pfill),
             book: dte_core::OrderBook::new(),
             pos: 0,
             ts: T0,
@@ -279,7 +291,8 @@ fn flag_off_with_model_matches_no_model_control() {
             },
             ..StrategyConfig::default()
         };
-        let mut strat = SignalStrategy::new(cfg, imb_model(2e-4)).with_pfill_model(pfill);
+        let mut strat =
+            SignalStrategy::new(cfg, imb_model(2e-4), eth_features()).with_pfill_model(pfill);
         run_synthetic(scenario.clone(), &mut strat, &sim_cfg).expect("sim run")
     };
     // (a) legacy: no model attached, flag off.
@@ -597,7 +610,7 @@ fn enabled_run_is_deterministic() {
         ..SimConfig::default()
     };
     let replay = || {
-        let mut strat = SignalStrategy::new(pfill_enabled(), imb_model(2e-4))
+        let mut strat = SignalStrategy::new(pfill_enabled(), imb_model(2e-4), eth_features())
             .with_pfill_model(Some(const_p_model(-5.0)));
         run_synthetic(scenario.clone(), &mut strat, &sim_cfg).expect("sim run")
     };

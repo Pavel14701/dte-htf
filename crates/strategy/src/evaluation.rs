@@ -7,7 +7,17 @@
 
 use std::collections::BTreeMap;
 
+use dte_core::{PRICE_SCALE, QTY_SCALE};
+
 use crate::config::Regime;
+
+/// Raw-notional → quote-currency divisor: `PRICE_SCALE × QTY_SCALE` =
+/// 1e10. Ties to the fixed-point boundary documented in `dte-core::fixed`
+/// (price scale 1e-4, qty scale 1e-6): `price_raw / PRICE_SCALE` is the
+/// USDT price, `qty_raw / QTY_SCALE` the coin qty, so the raw product
+/// `price_raw × qty_raw` divides by the scales' product to yield USDT.
+/// Exactly representable in `f64` (1e10 < 2^53).
+const NOTIONAL_SCALE: f64 = (PRICE_SCALE * QTY_SCALE) as f64;
 
 /// One fill tagged with its regime at fill time.
 #[derive(Clone, Debug)]
@@ -82,8 +92,8 @@ pub fn evaluate(
         let entry = report.regimes.entry(key).or_default();
         entry.fills += 1;
         let sign = if f.is_buy { -1.0 } else { 1.0 };
-        entry.cash_flow_raw += sign * f.price_raw as f64 * f.qty_raw as f64 / 1e10;
-        entry.fees_raw += f.fee_raw as f64 / 1e10;
+        entry.cash_flow_raw += sign * f.price_raw as f64 * f.qty_raw as f64 / NOTIONAL_SCALE;
+        entry.fees_raw += f.fee_raw as f64 / NOTIONAL_SCALE;
     }
 
     // Capacity: fees scale linearly with notional; PnL scales sub-linearly
@@ -93,10 +103,13 @@ pub fn evaluate(
             .iter()
             .map(|f| {
                 let sign = if f.is_buy { -1.0 } else { 1.0 };
-                sign * f.price_raw as f64 * f.qty_raw as f64 * scale / 1e10
+                sign * f.price_raw as f64 * f.qty_raw as f64 * scale / NOTIONAL_SCALE
             })
             .sum();
-        let total_fees: f64 = fills.iter().map(|f| f.fee_raw as f64 * scale / 1e10).sum();
+        let total_fees: f64 = fills
+            .iter()
+            .map(|f| f.fee_raw as f64 * scale / NOTIONAL_SCALE)
+            .sum();
         report.capacity.push(CapacityPoint {
             scale,
             pnl: total_cash - total_fees,
@@ -189,5 +202,37 @@ mod tests {
         ];
         let report = evaluate(&[], &curve, &[1.0]);
         assert_eq!(report.max_drawdown_raw, 200.0);
+    }
+
+    #[test]
+    fn notional_scale_matches_the_fixed_point_boundary() {
+        // The report is in quote-currency units: price_raw/PRICE_SCALE =
+        // USDT price, qty_raw/QTY_SCALE = coin qty, so the raw notional
+        // divides by PRICE_SCALE × QTY_SCALE. 47_000_000 raw = 4700 USDT,
+        // 5_000 raw = 0.005 coin → a buy is −23.5 USDT cash flow; a fee of
+        // 2_350_000_000 raw quote = 0.235 USDT.
+        let fills = vec![TaggedFill {
+            ts_ns: 0,
+            regime: Regime::QuoteBid,
+            is_buy: true,
+            price_raw: 47_000_000,
+            qty_raw: 5_000,
+            fee_raw: 2_350_000_000,
+        }];
+        let report = evaluate(&fills, &[], &[1.0]);
+        let bid = report.regimes.get("QuoteBid").unwrap();
+        assert!(
+            (bid.cash_flow_raw - -23.5).abs() < 1e-9,
+            "buy cash flow must be −(4700 × 0.005) USDT, got {}",
+            bid.cash_flow_raw
+        );
+        assert!(
+            (bid.fees_raw - 0.235).abs() < 1e-9,
+            "fee must be 0.235 USDT, got {}",
+            bid.fees_raw
+        );
+        // The capacity row carries the same conversion.
+        let point = &report.capacity[0];
+        assert!((point.pnl - (-23.5 - 0.235)).abs() < 1e-9);
     }
 }

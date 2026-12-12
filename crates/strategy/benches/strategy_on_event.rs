@@ -14,12 +14,13 @@
 static COUNTING: dte_core::alloc::CountingAllocator = dte_core::alloc::CountingAllocator;
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use dte_alpha::features::FeatureConfig;
 use dte_alpha::lin::{ModelKind, RidgeModel};
 use dte_backtester::{EventCtx, SimEvent, Strategy};
 use dte_core::book::Side;
 use dte_core::events::{Aggressor, SnapshotKind};
 use dte_core::events::{BookUpdate, UpdateKind};
-use dte_core::fixed::{Price, Qty};
+use dte_core::fixed::{Price, Qty, Tick};
 use dte_strategy::{apply_book_to, SignalStrategy, StrategyConfig};
 
 /// Events per run (the bench name's contract).
@@ -141,11 +142,19 @@ fn bench_model() -> RidgeModel {
 
 fn bench(c: &mut Criterion) {
     let events = build_stream();
+    // Explicit feature config of the bench ladder (round-2 C2): the
+    // stream books use `TICK_RAW` spacing — the instrument tick is
+    // stated, never a placeholder default.
+    let features = FeatureConfig {
+        tick: Tick::from_raw(TICK_RAW).expect("bench tick is valid"),
+        ..FeatureConfig::default()
+    };
     let mut group = c.benchmark_group("strategy");
     group.throughput(Throughput::Elements(EVENTS as u64));
     group.bench_function("strategy_on_event", |b| {
         b.iter(|| {
-            let mut strat = SignalStrategy::new(StrategyConfig::default(), bench_model());
+            let mut strat =
+                SignalStrategy::new(StrategyConfig::default(), bench_model(), features.clone());
             let mut book = dte_core::OrderBook::new();
             // Constant mid-band inventory keeps the two-sided quoting
             // path (QuoteBoth / Shield) hot for every iteration.
