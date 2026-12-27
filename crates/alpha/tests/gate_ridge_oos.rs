@@ -44,30 +44,48 @@
 //!    [`capture_series`]). capture ≪ raw ⇒ the run was riding the trend.
 //! 2. **Controls are env-pinned per campaign, not hard-coded.** The
 //!    committed post-fix control numbers (597 fills / −1.546 Sharpe) died
-//!    when WS1 landed FeatureRow v2 — exactly as the contract expects.
-//!    The pinned control asserts read the CURRENT-campaign control from
-//!    `DTE_CONTROL_JSON` (flat JSON: `{"fills":581,"sharpe":-0.574}`,
-//!    keys `fills` = pooled α2 fill records, `sharpe` = pooled α2 Sharpe
-//!    at 3-dp print precision). When the env var is absent the pin is
-//!    SKIPPED with a loud print — measure-and-print mode: measure, print,
-//!    re-pin per campaign via the env var.
+//!    when WS1 landed FeatureRow v2, and every sim-path number measured
+//!    before the H5 fix (2026-12-12, next point) with them — exactly as
+//!    the contract expects. The pinned control asserts read the
+//!    CURRENT-campaign control from `DTE_CONTROL_JSON` (flat JSON:
+//!    `{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}`, keys:
+//!    `fills` = pooled α2 fill records; `sharpe` = pooled α2 raw Sharpe
+//!    under the MAIN-gate pooling — the per-symbol per-second series
+//!    CONCATENATED at full length (`gate_ridge_oos_after_fees`,
+//!    `gate_huber_vs_ridge`); `sharpe_trunc` = the same run under the
+//!    TFA-gate pooling — every symbol truncated to the shortest series
+//!    before concatenating (`gate_tfa_ab`, `gate_feature_ablation`). Both
+//!    at 3-dp print precision. Neither is a time-aligned portfolio sum;
+//!    the main gate prints that one as a diagnostic). When the env var
+//!    is absent the pin is SKIPPED with a loud print — measure-and-print
+//!    mode: measure, print, re-pin per campaign via the env var.
+//! 3. **H5 (2026-12-12): the quoter sees the real book.** The harness used
+//!    to feed the quoter's extractor through a private sim→wire copy that
+//!    truncated every book batch to the 16-update inline window: the
+//!    quoter of every economic gate never saw the venue book (99.99 %
+//!    crossed rows on sym1). It now feeds through the PRODUCTION
+//!    converter (`dte_strategy::wire_from_sim`) under a hard per-event
+//!    assert, and every sim gate asserts `rows_crossed == 0`. All
+//!    sim-path numbers measured before the fix are void.
 //!
-//! CURRENT (FeatureRow v2) campaign pin, measured 2026-12-12 on
-//! `data/frozen_v07` (set alongside the archive dir):
+//! CURRENT campaign pin, measured 2026-12-12 on `data/frozen_v07` with
+//! the H5/H6-fixed harness (set alongside the archive dir):
 //!
 //! ```sh
 //! DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
-//!   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
-//!   cargo test --release -j 2 --test gate_ridge_oos -- --ignored --nocapture
+//!   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
+//!   cargo test --release -j 2 -p dte-alpha --test gate_ridge_oos -- --ignored --nocapture
 //! ```
 //! (run from the workspace root; NEVER `data/live` — a recorder is
 //! writing to it, the gate reads the FROZEN snapshot `data/frozen_v07`).
 
 use dte_alpha::extract_archive::extract_archive;
-use dte_alpha::features::{label_rows, FeatureConfig, FeatureExtractor, FeatureRow};
+use dte_alpha::features::{label_rows, FeatureConfig, FeatureExtractor, FeatureRow, LabeledRow};
 use dte_alpha::lin::sigmoid;
 use dte_alpha::lin::RidgeModel;
-use dte_alpha::validation::{block_bootstrap_pvalue, pbo_cscv, purged_walk_forward, WfConfig};
+use dte_alpha::validation::{
+    block_bootstrap_pvalue, pbo_cscv, pearson_ic, purged_walk_forward, WfConfig, WfFold,
+};
 use dte_alpha::validation::{
     brier_score, ece, log_loss, precision_recall_at, reliability_bins, roc_auc, ReliabilityBin,
 };
@@ -77,7 +95,7 @@ use dte_core::events::SnapshotKind;
 use dte_core::fixed::PRICE_SCALE;
 use dte_pricing::p_fill;
 use dte_recfmt::WireEvent;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 
 const QTY_PER_QUOTE_RAW: i64 = 5_000; // 0.005 coin (qty scale 1e-6)
@@ -147,14 +165,17 @@ type FoldSpecs = Vec<(i64, i64, RidgeModel)>;
 /// rebuilds the feature stack, so every committed control number changes;
 /// a control is re-pinned per campaign via the `DTE_CONTROL_JSON` env var
 /// — a flat JSON object, currently
-/// `{"fills":581,"sharpe":-0.574}` (keys: `fills` = pooled α2 fill
-/// records, `sharpe` = pooled α2 Sharpe at 3-dp print precision). When the
+/// `{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}` (keys: `fills`
+/// = pooled α2 fill records; `sharpe` = pooled α2 raw Sharpe under the
+/// main-gate pooling; `sharpe_trunc` = the same run under the TFA-gate
+/// pooling — the two conventions disagree, see the file header). When the
 /// env var is absent the pin is SKIPPED with a loud print —
 /// measure-and-print mode: the harness measures and prints the numbers;
 /// the campaign lead re-pins them by exporting the env var.
 struct ControlPin {
     fills: Option<f64>,
     sharpe: Option<f64>,
+    sharpe_trunc: Option<f64>,
 }
 
 /// Extract one numeric key from the flat control JSON — a hand parser (the
@@ -182,8 +203,9 @@ fn control_pin() -> ControlPin {
             let pin = ControlPin {
                 fills: control_json_num(&src, "fills"),
                 sharpe: control_json_num(&src, "sharpe"),
+                sharpe_trunc: control_json_num(&src, "sharpe_trunc"),
             };
-            if pin.fills.is_none() && pin.sharpe.is_none() {
+            if pin.fills.is_none() && pin.sharpe.is_none() && pin.sharpe_trunc.is_none() {
                 println!(
                     "CONTROL PIN NOT PARSEABLE (DTE_CONTROL_JSON={src:?}) — measure-and-print mode: control asserts SKIPPED"
                 );
@@ -193,11 +215,12 @@ fn control_pin() -> ControlPin {
         Err(_) => {
             println!(
                 "CONTROL PIN NOT SET (DTE_CONTROL_JSON absent) — measure-and-print mode: the pooled α2 control asserts are SKIPPED; \
-                 re-pin per campaign with e.g. DTE_CONTROL_JSON='{{\"fills\":581,\"sharpe\":-0.574}}'"
+                 re-pin per campaign with e.g. DTE_CONTROL_JSON='{{\"fills\":3732,\"sharpe\":-33.338,\"sharpe_trunc\":-35.046}}'"
             );
             ControlPin {
                 fills: None,
                 sharpe: None,
+                sharpe_trunc: None,
             }
         }
     }
@@ -221,6 +244,17 @@ impl ControlPin {
             assert!(
                 (actual - s).abs() < 5e-4,
                 "control [{what}]: pooled α2 Sharpe {s} pinned, got {actual}"
+            );
+        }
+    }
+
+    /// The same pin under the TFA-gate pooling convention (every symbol
+    /// truncated to the shortest series before concatenating).
+    fn assert_sharpe_trunc(&self, actual: f64, what: &str) {
+        if let Some(s) = self.sharpe_trunc {
+            assert!(
+                (actual - s).abs() < 5e-4,
+                "control [{what}]: pooled α2 Sharpe (truncate-to-shortest pooling) {s} pinned, got {actual}"
             );
         }
     }
@@ -329,6 +363,13 @@ struct SignalQuoter {
     extractor: FeatureExtractor,
     fcfg: FeatureConfig,
     folds: Vec<(i64, i64, RidgeModel)>, // test_start_ms, test_end_ms, model
+    /// Decision-path feature projection (feature ablation): the FeatureRow
+    /// v2 slots the fold models were fitted on, in design-matrix order.
+    /// The identity `0..8` (the default — every control gate) hands
+    /// `predict` the untouched vector, bit-identical to the pre-ablation
+    /// quoter; the EMPTY set feeds the constant 0.0 to the intercept-only
+    /// fits ([`predict_kept`]).
+    feat_keep: Vec<usize>,
     last_row: Option<FeatureRow>,
     order_seq: u64,
     /// Telemetry for the gate harness: pipeline stage counters.
@@ -501,6 +542,44 @@ pub struct Tele {
     /// `tfa_markouts > 0` — the single-threaded strategy is the only
     /// writer, the test harness the only reader).
     pub tfa_last_mean_bits: std::sync::atomic::AtomicU64,
+    /// H5 guard: feature rows the quoter's extractor emitted on a CROSSED
+    /// book (`spread_ticks < 0`). Row-level diagnostic of the feed; must
+    /// stay 0 on a healthy archive (asserted after every sim pass).
+    pub rows_crossed: std::sync::atomic::AtomicU64,
+    /// Feature ablation direction census — decision calls (fold hits) by
+    /// the sides the rule wants, at the prod α2 thresholds, WITH position:
+    /// `[bid only, ask only, both, none]` (the OFF-band inventory-reducing
+    /// side counts as "wanted"; `fold_hits` is their sum).
+    pub dir_bid_only: std::sync::atomic::AtomicI64,
+    /// See [`Tele::dir_bid_only`].
+    pub dir_ask_only: std::sync::atomic::AtomicI64,
+    /// See [`Tele::dir_bid_only`].
+    pub dir_both: std::sync::atomic::AtomicI64,
+    /// See [`Tele::dir_bid_only`].
+    pub dir_none: std::sync::atomic::AtomicI64,
+}
+
+/// H5 feed-parity guard, run after every simulator pass (HARNESS BUG H5,
+/// 2026-12-12): the quoter's extractor must have emitted exactly the
+/// offline row count (`n_rows` = `extract_archive(..).rows.len()` on the
+/// same files) and not a single row on a crossed book. The harness's
+/// former private sim→wire copy truncated book batches to the inline
+/// window, which broke both at once (rows lost on large batches; 99.99 %
+/// crossed rows on sym1). `n_rows` strictly equals the sim count only
+/// when the offline extractor suppressed nothing after a Gap marker (the
+/// simulator does not see Gap markers) — a mismatch names both counts.
+fn assert_h5_feed_parity(tele: &Tele, n_rows: usize, what: &str) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let rows = tele.rows.load(Relaxed) as usize;
+    let crossed = tele.rows_crossed.load(Relaxed);
+    assert_eq!(
+        rows, n_rows,
+        "H5 feed parity [{what}]: the quoter's extractor emitted {rows} rows, the offline extraction {n_rows}"
+    );
+    assert_eq!(
+        crossed, 0,
+        "H5 feed parity [{what}]: {crossed} feature rows on a crossed book"
+    );
 }
 
 impl SignalQuoter {
@@ -510,6 +589,7 @@ impl SignalQuoter {
             extractor: FeatureExtractor::new(),
             fcfg,
             folds,
+            feat_keep: (0..ABL_N).collect(),
             last_row: None,
             order_seq: 0,
             tele: std::sync::Arc::new(Tele::default()),
@@ -531,56 +611,23 @@ impl SignalQuoter {
             .map(|(_, _, m)| m)
     }
 
+    /// Feature ablation: decide on the KEEP-set projection `keep` (in
+    /// design-matrix order) instead of the full vector. Consuming builder
+    /// — every control gate leaves the default identity projection.
+    fn with_feature_keep(mut self, keep: Vec<usize>) -> Self {
+        self.feat_keep = keep;
+        self
+    }
+
+    /// Sim → wire through the PRODUCTION converter
+    /// (`crates/strategy/src/engine.rs::wire_from_sim`): the inline
+    /// `Book` delta when the batch fits the 16-update window, `BookLarge`
+    /// otherwise — never truncated. (H5, 2026-12-12: the harness's former
+    /// private copy pushed every update into the inline window and
+    /// silently dropped the 17th and later ones, so the quoter's extractor
+    /// never saw the real book.)
     fn sim_to_wire(ev: &SimEvent) -> Option<WireEvent> {
-        Some(match ev {
-            SimEvent::Book {
-                ts_local_ns,
-                seq,
-                snapshot,
-                updates,
-            } => WireEvent::Book(dte_core::events::BookDelta {
-                ts: dte_core::events::Ts {
-                    exchange_ms: ts_local_ns / 1_000_000,
-                    push_ms: ts_local_ns / 1_000_000,
-                    local_ns: *ts_local_ns,
-                },
-                seq: *seq,
-                cross_seq: 0,
-                snapshot: match snapshot {
-                    SnapshotKind::None => dte_core::events::SnapshotKind::None,
-                    SnapshotKind::Incremental => dte_core::events::SnapshotKind::Incremental,
-                    SnapshotKind::Replace => dte_core::events::SnapshotKind::Replace,
-                },
-                updates: {
-                    let mut v = dte_core::events::FixedVec::new();
-                    for u in updates {
-                        // may exceed 16 → the extractor's book still applies
-                        // them one by one; overflow of the inline window is
-                        // fine here because we hand it the events directly
-                        let _ = v.push(*u);
-                    }
-                    v
-                },
-            }),
-            SimEvent::Trade {
-                ts_local_ns,
-                price,
-                qty,
-                aggressor,
-                ..
-            } => WireEvent::Trade(dte_core::events::Trade {
-                ts: dte_core::events::Ts {
-                    exchange_ms: ts_local_ns / 1_000_000,
-                    push_ms: ts_local_ns / 1_000_000,
-                    local_ns: *ts_local_ns,
-                },
-                trade_id: 0,
-                price: *price,
-                qty: *qty,
-                aggressor: *aggressor,
-            }),
-            _ => return None,
-        })
+        Some(dte_strategy::wire_from_sim(ev))
     }
 }
 
@@ -595,9 +642,28 @@ impl Strategy for SignalQuoter {
             self.tfa_prelude(ctx);
         }
         // Feed the feature extractor the same bytes the offline extraction
-        // saw (train-serve parity by construction).
+        // saw (train-serve parity by construction) — through the
+        // PRODUCTION sim→wire converter (H5, see `sim_to_wire`), under a
+        // hard per-event guard: a book batch must arrive with EVERY update.
         if let Some(ev) = Self::sim_to_wire(ctx.event) {
+            if let SimEvent::Book { updates, .. } = ctx.event {
+                let fed = match &ev {
+                    WireEvent::Book(d) => d.updates.len(),
+                    WireEvent::BookLarge(b) => b.updates.len(),
+                    other => panic!("book event must map to a book wire event, got {other:?}"),
+                };
+                assert_eq!(
+                    fed,
+                    updates.len(),
+                    "H5 regression: the quoter's extractor feed lost book updates"
+                );
+            }
             for row in self.extractor.on_event(&ev, &self.fcfg) {
+                if row.spread_ticks < 0.0 {
+                    self.tele
+                        .rows_crossed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.last_row = Some(row);
                 self.tele
                     .rows
@@ -650,7 +716,9 @@ impl Strategy for SignalQuoter {
         // cap bounds the exposure). A neutral prediction quotes both sides
         // (naive MM reference path).
         let x = row.feature_vector();
-        let signal = model.predict(&x); // fraction of mid
+        // The ONE projection shared with the offline L1 metrics: identity
+        // for every control gate (the untouched vector).
+        let signal = predict_kept(model, &x, &self.feat_keep); // fraction of mid
         let signal_raw = signal * mid_raw as f64; // predicted move, raw units
         let threshold_raw = self.cfg.threshold_raw;
         let bid_orders: Vec<_> = ctx
@@ -673,6 +741,22 @@ impl Strategy for SignalQuoter {
         let want_ask = ctx.position_raw > -cap_raw
             && (signal_raw < -effective_threshold
                 || (signal_raw.abs() <= threshold_raw && ctx.position_raw > 0));
+        // Direction census (feature ablation readout; a counter, never
+        // read by the decision path).
+        match (want_bid, want_ask) {
+            (true, false) => {
+                self.tele.dir_bid_only.fetch_add(1, O::Relaxed);
+            }
+            (false, true) => {
+                self.tele.dir_ask_only.fetch_add(1, O::Relaxed);
+            }
+            (true, true) => {
+                self.tele.dir_both.fetch_add(1, O::Relaxed);
+            }
+            (false, false) => {
+                self.tele.dir_none.fetch_add(1, O::Relaxed);
+            }
+        }
         for o in &bid_orders {
             if !want_bid {
                 actions.push(Action::Cancel {
@@ -1156,6 +1240,79 @@ impl Strategy for Flat {
     }
 }
 
+/// An inter-row silence longer than this (ms) is a no-data gap (a
+/// recorder outage inside an OOS window) — see [`active_windows`].
+const NO_DATA_GAP_MS: i64 = 60_000;
+
+/// Split fold windows at no-data gaps (HARNESS BUG H6, 2026-12-12).
+///
+/// `sim::sample_equity` emits a flat sample for EVERY grid second up to
+/// the sim time, including seconds with no archive data. A recorder
+/// outage inside one fold window therefore lands in the per-second OOS
+/// series as a block of exact zeros (on `frozen_v07`: a 47-hour outage =
+/// 62 % of every symbol's samples), and the annualized Sharpe of the
+/// diluted series is understated by ≈ √(active share) — ×0.62 for sym1.
+/// Crypto trades 24/7 and the silence is OUR data gap, not a market
+/// closure: the honest scale is the ACTIVE second.
+///
+/// For each `(s, e)` the rows with `ts ∈ [s, e)` are walked in time
+/// order; every silence `> NO_DATA_GAP_MS` cuts the window into
+/// `[seg_start, last_row_ts + 1000)` and resumes at the grid second
+/// containing the next row. Windows without a gap come back unchanged.
+/// The per-second pair set then contains only seconds that carry data
+/// (up to silences shorter than the threshold). Every gate builds its
+/// series windows through this function.
+fn active_windows(windows: &[(i64, i64)], mid_rows: &[(i64, f64)]) -> Vec<(i64, i64)> {
+    let mut out = Vec::with_capacity(windows.len());
+    for &(s, e) in windows {
+        let from = mid_rows.partition_point(|r| r.0 < s);
+        let to = mid_rows.partition_point(|r| r.0 < e);
+        let Some(mut seg_start) = mid_rows.get(from).filter(|_| from < to).map(|r| r.0.min(s))
+        else {
+            continue; // no rows inside — nothing to measure
+        };
+        let mut prev_ts = mid_rows[from].0;
+        for &(ts, _) in &mid_rows[from..to] {
+            if ts - prev_ts > NO_DATA_GAP_MS {
+                out.push((seg_start, prev_ts + 1000));
+                seg_start = ts - ts.rem_euclid(1000); // grid second of the first row back
+            }
+            prev_ts = ts;
+        }
+        out.push((seg_start, e));
+    }
+    out
+}
+
+#[test]
+fn active_windows_cut_at_no_data_gaps_and_leave_clean_windows_alone() {
+    // 1 s cadence, a 2-hour outage in the middle of one window.
+    let mut rows: Vec<(i64, f64)> = (0..3600).map(|s| (s * 1000, 100.0)).collect();
+    rows.extend((10_800..14_400).map(|s| (s * 1000, 100.0)));
+    // A clean window: unchanged, bit for bit.
+    assert_eq!(
+        active_windows(&[(0, 3_600_000)], &rows),
+        vec![(0, 3_600_000)]
+    );
+    // The straddling window: two segments, the outage excluded.
+    let got = active_windows(&[(0, 14_400_000)], &rows);
+    assert_eq!(
+        got,
+        vec![(0, 3_600_000), (10_800_000, 14_400_000)],
+        "segments: [start, last row + 1 s) and [grid second of the first row back, end)"
+    );
+    // A short silence (30 s) is not a gap.
+    let mut quiet: Vec<(i64, f64)> = (0..100).map(|s| (s * 1000, 1.0)).collect();
+    quiet.extend((130..200).map(|s| (s * 1000, 1.0)));
+    assert_eq!(active_windows(&[(0, 200_000)], &quiet), vec![(0, 200_000)]);
+    // Windows without rows vanish; several windows stay independent.
+    assert!(active_windows(&[(5_000_000, 6_000_000)], &rows).is_empty());
+    assert_eq!(
+        active_windows(&[(0, 1_000_000), (12_000_000, 12_500_000)], &rows),
+        vec![(0, 1_000_000), (12_000_000, 12_500_000)]
+    );
+}
+
 /// Per-second equity diffs with their exact sample boundaries
 /// `(t0_ns, t1_ns, Δequity)` from the simulator's equity curve
 /// (mark-to-mid, sampled per `return_interval_ms`), restricted to the OOS
@@ -1306,6 +1463,37 @@ fn sharpe(series: &[f64]) -> f64 {
     mean / var.sqrt() * (31_536_000.0_f64).sqrt()
 }
 
+/// TIME-ALIGNED PORTFOLIO SERIES (harness diagnostic, 2026-12-12): the
+/// per-second PnL of several symbols SUMMED at the same sample boundary —
+/// what the strategies would earn together. The gates' "pooled" series
+/// CONCATENATE instead (one symbol's seconds never line up with the next
+/// one's), so their Sharpe is a mixture, not a portfolio Sharpe; the main
+/// gate prints this one next to them. The input is the same pair multiset
+/// the concatenated series is built from; a boundary missing from a
+/// symbol contributes 0 (it was not quoting there).
+fn aligned_sum(parts: &[Vec<(i64, f64)>]) -> Vec<(i64, f64)> {
+    let mut sum: BTreeMap<i64, f64> = BTreeMap::new();
+    for part in parts {
+        for &(t, v) in part {
+            *sum.entry(t).or_insert(0.0) += v;
+        }
+    }
+    sum.into_iter().collect()
+}
+
+#[test]
+fn aligned_sum_adds_the_same_second_across_symbols() {
+    let a = vec![(0, 1.0), (1_000, 2.0), (1_000, 0.5)];
+    let b = vec![(1_000, 3.0), (2_000, 5.0)];
+    // Boundary-sorted; a boundary only one symbol has keeps its value; a
+    // repeated boundary inside one symbol adds up (same pair multiset rule).
+    assert_eq!(
+        aligned_sum(&[a, b]),
+        vec![(0, 1.0), (1_000, 5.5), (2_000, 5.0)]
+    );
+    assert!(aligned_sum(&[]).is_empty());
+}
+
 fn run_with_flat(
     files: &[PathBuf],
     sim_cfg: &dte_backtester::SimConfig,
@@ -1351,19 +1539,21 @@ fn sym_files(root: &std::path::Path, sym_dir: &str) -> Vec<PathBuf> {
 /// the committed `gate_ridge_oos_after_fees` control numbers stay
 /// bit-identical), then the Huber M-estimator set on the SAME design
 /// matrices (`fit_huber(..., lambda 1.0, delta None → auto 1.4826·MAD,
-/// 25 IRLS sweeps, tol 1e-9)`) — plus the labeled-row count, the raw
-/// event count, and the full-archive per-row `(exchange ts_ms, mid)`
-/// series the CAPTURE Sharpe's per-second mid boundaries binary-search
-/// ([`capture_series`]; ts-sorted by construction — asserted). `t0` is
-/// the sweep clock for the progress line.
+/// 25 IRLS sweeps, tol 1e-9)`) — plus the labeled-row count, the
+/// feature-row count (the H5 feed-parity reference of every sim pass),
+/// the raw event count, and the full-archive per-row `(exchange ts_ms,
+/// mid)` series the CAPTURE Sharpe's per-second mid boundaries
+/// binary-search ([`capture_series`]; ts-sorted by construction —
+/// asserted). `t0` is the sweep clock for the progress line.
 fn extract_and_fit(
     files: &[PathBuf],
     tick_raw: i64,
     horizon_ms: i64,
     wf: WfConfig,
     t0: std::time::Instant,
-) -> (FoldSpecs, FoldSpecs, usize, u64, Vec<(i64, f64)>) {
-    // (Ridge — committed control path, Huber — Stage G, labeled rows, events, mid series)
+) -> (FoldSpecs, FoldSpecs, usize, usize, u64, Vec<(i64, f64)>) {
+    // (Ridge — committed control path, Huber — Stage G, labeled rows,
+    // feature rows, events, mid series)
     let fcfg = sym_fcfg(tick_raw);
     let extraction = extract_archive(files, &fcfg).expect("archive extraction");
     println!(
@@ -1386,6 +1576,7 @@ fn extract_and_fit(
     let labeled = label_rows(&extraction.rows, horizon_ms);
     assert!(labeled.len() > 10_000, "too few labeled rows for the gate");
     let n_labeled = labeled.len();
+    let n_rows = extraction.rows.len();
     let events_read = extraction.stats.events_read;
     drop(extraction); // free the unlabeled row matrix before the sim passes
 
@@ -1448,7 +1639,14 @@ fn extract_and_fit(
     }
     assert!(!fold_specs.is_empty(), "no OOS folds");
     assert_eq!(huber_specs.len(), fold_specs.len());
-    (fold_specs, huber_specs, n_labeled, events_read, mid_rows)
+    (
+        fold_specs,
+        huber_specs,
+        n_labeled,
+        n_rows,
+        events_read,
+        mid_rows,
+    )
 }
 
 #[test]
@@ -1479,6 +1677,9 @@ fn gate_ridge_oos_after_fees() {
     let mut pooled_cap_a1: Vec<f64> = Vec::new();
     let mut pooled_cap_base: Vec<f64> = Vec::new();
     let mut pooled_cap_free: Vec<f64> = Vec::new();
+    // Time-aligned portfolio parts (diagnostic — see [`aligned_sum`]).
+    let mut port_raw_parts: Vec<Vec<(i64, f64)>> = Vec::new();
+    let mut port_cap_parts: Vec<Vec<(i64, f64)>> = Vec::new();
     let (mut fills_a2, mut fills_a1) = (0usize, 0usize);
     let (mut fees_a2, mut fees_a1) = (0i128, 0i128);
     let mut digest_pairs: Vec<(u64, u64)> = Vec::new(); // (α1, α2) per symbol
@@ -1491,12 +1692,13 @@ fn gate_ridge_oos_after_fees() {
         let files = sym_files(&root, sym_dir);
         // Stage G: the Huber spec set is built by the shared harness but
         // this committed control gate stays Ridge-only (bit-compatibility).
-        let (fold_specs, _huber_specs, n_labeled, events, mid_rows) =
+        let (fold_specs, _huber_specs, n_labeled, n_rows, events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         total_events += events;
         total_labeled += n_labeled;
         total_folds += fold_specs.len();
         let windows: Vec<(i64, i64)> = fold_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let windows = active_windows(&windows, &mid_rows);
         println!(
             "  folds: {} ({} rows/fold), t={:?}",
             fold_specs.len(),
@@ -1531,14 +1733,19 @@ fn gate_ridge_oos_after_fees() {
 
         let (rep_alpha2, tele2) = run_with(mk(2.0, offset_ms));
         println!(
-            "  tele α2: rows={} book_events={} fold_hits={} actions={} places={}",
+            "  tele α2: rows={} book_events={} fold_hits={} actions={} places={} rows_crossed={}",
             tele2.rows.load(std::sync::atomic::Ordering::Relaxed),
             tele2.book_events.load(std::sync::atomic::Ordering::Relaxed),
             tele2.fold_hits.load(std::sync::atomic::Ordering::Relaxed),
             tele2.actions.load(std::sync::atomic::Ordering::Relaxed),
             tele2.places.load(std::sync::atomic::Ordering::Relaxed),
+            tele2
+                .rows_crossed
+                .load(std::sync::atomic::Ordering::Relaxed),
         );
-        let (rep_alpha1, _) = run_with(mk(1.0, offset_ms));
+        assert_h5_feed_parity(&tele2, n_rows, &format!("{sym_dir} α2"));
+        let (rep_alpha1, tele1) = run_with(mk(1.0, offset_ms));
+        assert_h5_feed_parity(&tele1, n_rows, &format!("{sym_dir} α1"));
         let rep_base = run_with_flat(&files, &sim_cfg);
         assert_eq!(rep_base.fills.len(), 0, "baseline must not fill");
 
@@ -1591,12 +1798,35 @@ fn gate_ridge_oos_after_fees() {
         let mut s_free = mk(2.0, offset_ms);
         let rep_a2_free =
             dte_backtester::run_archive(&files, &mut s_free, &zero_fee_cfg).expect("zero-fee sim");
+        assert_h5_feed_parity(&s_free.tele, n_rows, &format!("{sym_dir} α2 zero-fee"));
         let series_free = per_second_pnl(&rep_a2_free, &windows);
         let s_free = sharpe(&series_free);
         let (cap_free, _miss_free, _pairs_free) =
             capture_series(&rep_a2_free, &windows, &mid_rows, offset_ms);
         assert_eq!(cap_free.len(), series_free.len(), "capture/raw alignment");
         let cs_free = sharpe(&cap_free);
+
+        // Time-aligned portfolio parts (diagnostic): every pair's sample
+        // boundary, to SUM the symbols per second after the loop.
+        let stamps_a2: Vec<i64> = per_second_samples(&rep_alpha2, &windows)
+            .iter()
+            .map(|s| s.0)
+            .collect();
+        assert_eq!(stamps_a2.len(), series_alpha2.len(), "stamp/raw alignment");
+        port_raw_parts.push(
+            stamps_a2
+                .iter()
+                .zip(&series_alpha2)
+                .map(|(&t, &v)| (t, v))
+                .collect(),
+        );
+        port_cap_parts.push(
+            stamps_a2
+                .iter()
+                .zip(&cap_alpha2)
+                .map(|(&t, &v)| (t, v))
+                .collect(),
+        );
 
         // REWORK WS2 primary-metric prints: raw AND capture Sharpe (+ capture
         // maxDD) per run; capture ≪ raw ⇒ the run was riding the trend.
@@ -1704,6 +1934,25 @@ fn gate_ridge_oos_after_fees() {
         "ZERO-FEE pooled diagnostic: raw sharpe={:.3} CAPTURE sharpe={:.3}",
         sharpe(&pooled_free),
         sharpe(&pooled_cap_free)
+    );
+    // Time-aligned portfolio DIAGNOSTIC: the pooled numbers above
+    // concatenate the symbols' series; these sum them per second instead.
+    let port_raw: Vec<f64> = aligned_sum(&port_raw_parts)
+        .into_iter()
+        .map(|p| p.1)
+        .collect();
+    let port_cap: Vec<f64> = aligned_sum(&port_cap_parts)
+        .into_iter()
+        .map(|p| p.1)
+        .collect();
+    println!(
+        "TIME-ALIGNED portfolio diagnostic (per-second SUM of the symbols over {} seconds — a different series from the pooled one above): raw sharpe={:.3} CAPTURE sharpe={:.3} capture maxDD={:.4}$ total raw PnL={:.2}$ (fees {:.2}$)",
+        port_raw.len(),
+        sharpe(&port_raw),
+        sharpe(&port_cap),
+        max_drawdown(&port_cap) / RAW_QUOTE_PER_USDT,
+        port_raw.iter().sum::<f64>() / RAW_QUOTE_PER_USDT,
+        fees_a2 as f64 / RAW_QUOTE_PER_USDT
     );
     println!("bootstrap p(α2 ≤ base) = {p_value:.4}");
     println!("PBO(3 configs, noisy) = {pbo:.3}");
@@ -1823,12 +2072,13 @@ fn gate_pbo_cscv_sweep() {
     for &(sym_dir, tick_raw) in SYMBOLS.iter() {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (fold_specs, _huber_specs, n_labeled, events, mid_rows) =
+        let (fold_specs, _huber_specs, n_labeled, n_rows, events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         total_events += events;
         total_labeled += n_labeled;
         total_folds += fold_specs.len();
         let windows: Vec<(i64, i64)> = fold_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let windows = active_windows(&windows, &mid_rows);
         println!("  folds: {} ({} rows/fold)", fold_specs.len(), wf.test_rows);
         let offset_ms = cal_offset_ms(&files);
 
@@ -1863,6 +2113,7 @@ fn gate_pbo_cscv_sweep() {
             );
             let report =
                 dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
+            assert_h5_feed_parity(&strat.tele, n_rows, &format!("{sym_dir} {name}"));
             println!(
                 "  swept {name}: fills={} t={:?}",
                 report.fills.len(),
@@ -2005,10 +2256,18 @@ fn gate_pbo_cscv_sweep() {
     println!("DSR(prod_a2, trials={k_trials}, n_obs={pooled_len}) = {dsr_prod:.3}");
     println!("total sweep runtime: {:?}", t0.elapsed());
 
-    let verdict = if pbo9 < 0.3 {
-        "PBO VERDICT: PASS — edge survives multiple-testing correction (PBO < 0.3)"
-    } else {
+    // A low PBO only says the configs RANK stably. With every config
+    // negative after fees there is no edge to defend (H5 re-measure:
+    // PBO 0.014 next to Sharpe −33 and DSR 0.000 must not read as a PASS),
+    // so PASS additionally needs the deploy config positive after fees and
+    // significant against its own trials (DSR ≥ 0.95).
+    let prod_positive = sharpe(&pooled[0]) > 0.0;
+    let verdict = if pbo9 >= 0.3 {
         "PBO VERDICT: FAIL — PBO ≥ 0.3: config selection is not distinguishable from overfitting"
+    } else if !prod_positive || dsr_prod < 0.95 {
+        "PBO VERDICT: MEANINGLESS — PBO < 0.3, but the deploy config is not a significant positive after fees (Sharpe > 0 and DSR ≥ 0.95 required): a stable ranking of uniformly losing configs is not an edge"
+    } else {
+        "PBO VERDICT: PASS — edge survives multiple-testing correction (PBO < 0.3, deploy config positive after fees, DSR ≥ 0.95)"
     };
     println!("{verdict}");
 
@@ -2192,14 +2451,15 @@ struct SymRow {
 /// equal, fills > 10 per model — plus the CONTROL CHECK, now an
 /// ENV-PINNED re-measure-and-print control (REWORK CAMPAIGN CONTRACT):
 /// the Ridge α2 pooled Sharpe/fills are pinned to `DTE_CONTROL_JSON`
-/// (`{"fills":581,"sharpe":-0.574}` for the current FeatureRow-v2 campaign, measured 2026-12-12 on frozen_v07 —
-/// the pre-fix committed numbers 11.145 / 285 were measured on the buggy
-/// stack; WS1's FeatureRow v2 rebuilds them, re-pin per campaign), with a
+/// (`{"fills":3732,"sharpe":-33.338}` here — the `sharpe` key, main-gate
+/// pooling; measured 2026-12-12 on frozen_v07 with the H5-fixed harness —
+/// every earlier control was measured on a defective stack or harness;
+/// re-pin per campaign), with a
 /// loud measure-and-print notice when the env var is absent.
 ///
 /// ```sh
 /// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
-///   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
+///   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
 ///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_huber_vs_ridge
 /// ```
 /// (run from the workspace root; NEVER `data/live` — a recorder is
@@ -2237,13 +2497,13 @@ fn gate_huber_vs_ridge() {
     for (sym_dir, tick_raw) in SYMBOLS {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (ridge_specs, huber_specs, _n_labeled, _events, mid_rows) =
+        let (ridge_specs, huber_specs, _n_labeled, n_rows, _events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         let windows_r: Vec<(i64, i64)> = ridge_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
         let windows_h: Vec<(i64, i64)> = huber_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
         // Mechanical: both model sets must share the exact fold windows.
         assert_eq!(windows_r, windows_h, "ridge/huber fold windows diverged");
-        let windows = windows_r;
+        let windows = active_windows(&windows_r, &mid_rows);
         println!(
             "  folds: {} ({} rows/fold), t={:?}",
             ridge_specs.len(),
@@ -2263,19 +2523,23 @@ fn gate_huber_vs_ridge() {
                     .collect(),
             )
         };
-        let run_with = |specs: &[(i64, i64, RidgeModel)]| -> dte_backtester::SimReport {
+        let run_with = |specs: &[(i64, i64, RidgeModel)]| -> (dte_backtester::SimReport, std::sync::Arc<Tele>) {
             let mut s = mk(specs);
-            dte_backtester::run_archive(&files, &mut s, &sim_cfg).expect("sim runs")
+            let report = dte_backtester::run_archive(&files, &mut s, &sim_cfg).expect("sim runs");
+            let tele = s.tele.clone();
+            (report, tele)
         };
 
-        let rep_ridge = run_with(&ridge_specs);
+        let (rep_ridge, tele_ridge) = run_with(&ridge_specs);
+        assert_h5_feed_parity(&tele_ridge, n_rows, &format!("{sym_dir} ridge"));
         println!(
             "  ridge α2: fills={}, fees={}, t={:?}",
             rep_ridge.fills.len(),
             rep_ridge.fees_total_raw,
             t0.elapsed()
         );
-        let rep_huber = run_with(&huber_specs);
+        let (rep_huber, tele_huber) = run_with(&huber_specs);
+        assert_h5_feed_parity(&tele_huber, n_rows, &format!("{sym_dir} huber"));
         println!(
             "  huber α2: fills={}, fees={}, t={:?}",
             rep_huber.fills.len(),
@@ -2458,6 +2722,13 @@ fn gate_huber_vs_ridge() {
         dd_huber / RAW_QUOTE_PER_USDT,
         dd_ridge / RAW_QUOTE_PER_USDT,
     );
+    if s_ridge < 0.0 {
+        // The DD rule compares two risk profiles of ONE strategy; with the
+        // control itself losing after fees it decides nothing economic.
+        println!(
+            "NOTE: the ridge control is NEGATIVE after fees (pooled Sharpe {s_ridge:.3}) — this mechanical DD comparison carries no economic weight: neither model has an edge to insure"
+        );
+    }
     if !pass && (pf_huber > pf_ridge || cvar_huber > cvar_ridge) {
         // Review asked to surface this explicitly: DD gate failed but the
         // robust fit shows a better loss shape → candidate for reiteration.
@@ -2493,10 +2764,10 @@ fn gate_huber_vs_ridge() {
     assert!(fills_huber > 10, "huber quoting never engaged");
     // CONTROL CHECK (REWORK CAMPAIGN CONTRACT — env-pinned): the Ridge
     // α2 path must reproduce the CURRENT-campaign control numbers
-    // (DTE_CONTROL_JSON keys fills/sharpe; the current FeatureRow-v2
-    // campaign pins 581 / −0.574, measured on frozen_v07 — see the file
-    // header; the committed post-fix numbers were 597 / −1.546). Absent env → loud
-    // measure-and-print notice, no pin (numbers are being rebuilt).
+    // (DTE_CONTROL_JSON keys fills/sharpe under the main-gate pooling; the
+    // H5-fixed harness measures 3732 / −33.338 on frozen_v07 — see the file
+    // header). Absent env → loud
+    // measure-and-print notice, no pin.
     let pin = control_pin();
     pin.assert_fills(fills_ridge, "gate_huber_vs_ridge ridge");
     pin.assert_sharpe(s_ridge, "gate_huber_vs_ridge ridge");
@@ -2684,15 +2955,15 @@ struct SymP6 {
 /// non-empty train-fit / train-calib / OOS split with both classes in
 /// each, refit determinism (bit-identical model, Δc AND probabilities),
 /// and the CONTROL CHECK — pooled α2 fill records must equal the
-/// CURRENT-campaign env pin (DTE_CONTROL_JSON key `fills`; the current
-/// FeatureRow-v2 campaign measures 581 on frozen_v07, the committed
-/// post-fix number was 597, pre-fix 285 was the buggy stack),
-/// proving the P6 instrumentation left quoting behavior bit-identical.
+/// CURRENT-campaign env pin (DTE_CONTROL_JSON key `fills` = 3732 on the
+/// H5-fixed harness; the blind harness measured 581 / 597, the pre-fix
+/// stack 285), proving the P6 instrumentation left quoting behavior
+/// bit-identical.
 /// Absent env → loud measure-and-print notice, no pin.
 ///
 /// ```sh
 /// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
-///   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
+///   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
 ///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_pfill_calibration --nocapture
 /// ```
 /// (run from the workspace root; NEVER `data/live` — a recorder is
@@ -2724,7 +2995,7 @@ fn gate_pfill_calibration() {
         // the prod α2 quoter path); ONE α2 sim pass per symbol (stage-D
         // runtime rule: extraction dominates, the sim is the only
         // per-test cost on top of it).
-        let (fold_specs, _huber_specs, _n_labeled, _events, _mid_rows) =
+        let (fold_specs, _huber_specs, _n_labeled, n_rows, _events, _mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         let offset_ms = cal_offset_ms(&files);
         let mut strat = SignalQuoter::new(
@@ -2737,6 +3008,7 @@ fn gate_pfill_calibration() {
         );
         let report = dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
         let tele = strat.tele.clone();
+        assert_h5_feed_parity(&tele, n_rows, &format!("{sym_dir} gate_pfill_calibration"));
         let log: Vec<PlaceLog> = tele.places_log.lock().expect("places log readable").clone();
         assert!(
             log.iter().all(|r| r.fold_idx != usize::MAX),
@@ -3006,9 +3278,16 @@ fn gate_pfill_calibration() {
     let (row_l, ece_l, _auc_l) = metric_row("logistic(weighted)", &p_log);
     let (row_r, ece_r, auc_r) = metric_row("logistic+recalib", &p_recal);
     let (row_b, _, _) = metric_row("exp-decay p_fill(0.5)", &p_base);
+    // The reference the ECE gate cannot see: at a ~1 % base rate a CONSTANT
+    // predictor scores ECE ≈ 0 too, so "ECE < 0.05" alone is near-vacuous.
+    // The content is in discrimination (AUC) and in Brier against this row.
+    let p_const_rate = (n_pos_train + n_pos_calib) as f64 / (n_train + n_calib).max(1) as f64;
+    let p_const = vec![p_const_rate; n_test];
+    let (row_c, _, _) = metric_row("const train base rate", &p_const);
     println!("{row_l}");
     println!("{row_r}");
     println!("{row_b}");
+    println!("{row_c}");
     ascii_reliability("logistic(weighted)", &reliability_bins(&p_log, &y_test, 10));
     ascii_reliability("logistic+recalib", &reliability_bins(&p_recal, &y_test, 10));
     ascii_reliability(
@@ -3023,6 +3302,19 @@ fn gate_pfill_calibration() {
     println!(
         "P6 GATE: {} — ECE(recalibrated) = {ece_r:.4} (gate < {P6_ECE_GATE}); AUC = {auc_r:.2}; intercept correction Δc = {c_corr:+.4} log-odds (raw logistic ECE was {ece_l:.4}, report-only)",
         if pass { "PASS" } else { "FAIL" }
+    );
+    let (brier_r, brier_c) = (
+        brier_score(&p_recal, &y_test),
+        brier_score(&p_const, &y_test),
+    );
+    println!(
+        "reference check: Brier(logistic+recalib) {brier_r:.4} vs a constant p = train base rate ({p_const_rate:.4}) {brier_c:.4} → the model {} the constant; at a {:.2} % base rate the ECE gate is near-vacuous, read AUC and this line",
+        if brier_r < brier_c {
+            "BEATS"
+        } else {
+            "does NOT beat"
+        },
+        100.0 * base_rate
     );
     println!("total runtime: {:?}", t0.elapsed());
 
@@ -3058,9 +3350,8 @@ fn gate_pfill_calibration() {
     );
     // CONTROL CHECK (REWORK CAMPAIGN CONTRACT — env-pinned): the
     // instrumented quoter must reproduce the CURRENT-campaign control's
-    // pooled α2 fill records exactly (DTE_CONTROL_JSON key `fills`; the
-    // current FeatureRow-v2 campaign measures 581 on frozen_v07 — the
-    // committed post-fix number was 597, pre-fix 285 the buggy stack) — proof the P6 logging left quoting behavior
+    // pooled α2 fill records exactly (DTE_CONTROL_JSON key `fills` = 3732
+    // on the H5-fixed harness) — proof the P6 logging left quoting behavior
     // bit-identical. Absent env → loud notice, no pin.
     control_pin().assert_fills(total_fill_records, "gate_pfill_calibration");
 }
@@ -3666,6 +3957,7 @@ fn gate_random_signal_control() {
             noise_specs.push((s, e, model));
         }
         let windows: Vec<(i64, i64)> = noise_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let windows = active_windows(&windows, &mid_rows);
         let offset_ms = cal_offset_ms(&files);
         let mk = |specs: &[(i64, i64, RidgeModel)]| {
             SignalQuoter::new(
@@ -3679,6 +3971,11 @@ fn gate_random_signal_control() {
         };
         let mut strat = mk(&noise_specs);
         let rep = dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
+        assert_h5_feed_parity(
+            &strat.tele,
+            extraction.rows.len(),
+            &format!("{sym_dir} noise"),
+        );
         let rep_base = run_with_flat(&files, &sim_cfg);
         // Trend diagnostic: WHY does noise PnL drift? first→last labeled
         // mid across the archive window — a strongly trending window gives
@@ -3813,7 +4110,7 @@ fn gate_random_signal_control() {
 //
 // ```sh
 // DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
-//   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
+//   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
 //   cargo test --release -j 2 --test gate_ridge_oos -- --ignored gate_pfill_audit --nocapture
 // ```
 // (run from the workspace root; the LIVE archive `data/live` must NOT be
@@ -4547,16 +4844,18 @@ fn audit_print_pcts(name: &str, vals: &[i64]) {
     );
 }
 
-/// LEAKAGE AUDIT of the P(Fill) calibration dataset/model (AUC 0.826 OOS —
-/// above the 0.80 HFT suspicion threshold). One gate-identical dataset
+/// LEAKAGE AUDIT of the P(Fill) calibration dataset/model (commissioned by
+/// an AUC of 0.826 OOS on the BLIND harness — above the 0.80 HFT suspicion
+/// threshold; the H5-fixed harness measures 0.704 and the probes stay as
+/// the standing leakage check). One gate-identical dataset
 /// build per symbol (same extraction, folds, prod α2 sim pass and
 /// FILLED/CANCEL_BEFORE_TOUCH taxonomy as [`gate_pfill_calibration`]), a
 /// second future-blind touch-timeline replay per symbol for the ±shift
 /// feature reconstruction, then the three probes (temporal integrity
 /// pre/at/post refits, feature ablation, label/sim-mechanics sanity).
 /// All verdicts PRINTED; mechanical asserts guard dataset identity (fill
-/// records == the `DTE_CONTROL_JSON` `fills` env pin — the current
-/// FeatureRow-v2 campaign measures 581; absent env → loud
+/// records == the `DTE_CONTROL_JSON` `fills` env pin — 3732 on the
+/// H5-fixed harness; absent env → loud
 /// measure-and-print notice) and the
 /// Test-1(a) integrity properties.
 #[test]
@@ -4596,6 +4895,7 @@ fn gate_pfill_audit() {
         );
         let report = dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
         let log: Vec<PlaceLog> = strat.tele.places_log.lock().expect("places log").clone();
+        assert_h5_feed_parity(&strat.tele, rows.len(), &format!("{sym_dir} audit pass 1"));
         drop(strat);
         total_placements += log.len();
         total_fill_records += report.fills.len();
@@ -4696,7 +4996,7 @@ fn gate_pfill_audit() {
 
     println!("=== P(FILL) LEAKAGE AUDIT (frozen snapshot, pooled 3 symbols, prod α2) ===");
     println!(
-        "placements={} fill_records={} (dataset-identity pin = DTE_CONTROL_JSON `fills`; the audited 0.826 measured 597 post-fix) t={:?}",
+        "placements={} fill_records={} (dataset-identity pin = DTE_CONTROL_JSON `fills` = 3732 on the H5-fixed harness) t={:?}",
         total_placements,
         total_fill_records,
         t0.elapsed()
@@ -4960,6 +5260,78 @@ fn gate_pfill_audit() {
         _ => println!("VERDICT 2: UNAVAILABLE — an ablation fit degenerated"),
     }
 
+    // --- TEST 2(b): per-feature LOO / LOI -----------------------------------
+    // (2026-12-12) The subsets above localize the information by feature
+    // FAMILY; this localizes it per feature: drop one column
+    // (leave-one-out — what does the fit lose without it?) and keep one
+    // (leave-one-in — what does it carry alone?), under the same split /
+    // weights / recalibration as every other audit fit. A LOO loss ≤ 0
+    // means the fit did not need the column.
+    println!("--- TEST 2b: per-feature leave-one-out / leave-one-in (same split/weights/recalibration) ---");
+    let design = |cols: &[usize]| -> Vec<f64> {
+        let mut x = Vec::with_capacity(n_recs * cols.len());
+        for r in &recs {
+            let f = r.place.features();
+            x.extend(cols.iter().map(|&c| f[c]));
+        }
+        x
+    };
+    let show = |f: &Option<AuditFit>| match f {
+        Some(f) => format!("{:.4} (n_test {})", f.auc, f.n_test),
+        None => "SKIPPED (degenerate split)".to_string(),
+    };
+    let mut marginal: Vec<(f64, &str)> = Vec::new();
+    for (j, fname) in P6_FEATURE_NAMES.iter().enumerate() {
+        let loo_cols: Vec<usize> = (0..6).filter(|&c| c != j).collect();
+        let fit_loo = audit_fit_eval(
+            &format!("loo-{fname}"),
+            &design(&loo_cols),
+            5,
+            &all_idx,
+            &recs,
+        );
+        let fit_loi = audit_fit_eval(&format!("loi-{fname}"), &design(&[j]), 1, &all_idx, &recs);
+        let delta = match (auc_full, fit_loo.as_ref()) {
+            (Some(af), Some(fl)) => {
+                marginal.push((af - fl.auc, fname));
+                format!(" [{:+.4} vs full-6]", fl.auc - af)
+            }
+            _ => String::new(),
+        };
+        println!(
+            "  {fname:<18} LOO AUC {}{delta} | LOI AUC {}",
+            show(&fit_loo),
+            show(&fit_loi)
+        );
+    }
+    match (auc_full, marginal.len()) {
+        (Some(af), 6) => {
+            // `marginal` = (full-6 AUC − LOO AUC, feature): positive = the
+            // fit lost AUC without the column, negative = dropping it helped.
+            let n_cost = marginal.iter().filter(|m| m.0 > 0.0).count();
+            let costliest = marginal
+                .iter()
+                .filter(|m| m.0 > 0.0)
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let best_drop = marginal.iter().min_by(|a, b| a.0.total_cmp(&b.0));
+            let cost_text = match costliest {
+                Some(c) => format!("largest cost: {} ({:+.4} AUC)", c.1, -c.0),
+                None => "no column costs AUC".to_string(),
+            };
+            let gain_text = match best_drop {
+                Some(g) if g.0 < 0.0 => {
+                    format!("largest gain from dropping: {} ({:+.4} AUC)", g.1, -g.0)
+                }
+                _ => "no drop gains AUC".to_string(),
+            };
+            println!(
+                "VERDICT 2b: {n_cost} of 6 features cost AUC when dropped (full-6 {af:.4}); {cost_text}; {gain_text}"
+            );
+            println!("  reading: a near-zero LOO change means the column is redundant GIVEN the others (a correlated column carries it, or it carries nothing); the LOI AUC's distance from 0.5 is what it carries alone");
+        }
+        _ => println!("VERDICT 2b: UNAVAILABLE — the full-6 fit degenerated"),
+    }
+
     // --- TEST 3(a): q_ahead distributions -----------------------------------
     println!("--- TEST 3a: q_ahead distributions (queue-threshold detector probe) ---");
     let filled_proxy: Vec<i64> = recs
@@ -5108,18 +5480,16 @@ fn gate_pfill_audit() {
         );
     }
     println!(
-        "control: pooled fill records = {total_fill_records} (env-pinned per campaign — the audited 0.826/ECE-0.0289 dataset measured 597 on the post-fix stack), t={:?}",
+        "control: pooled fill records = {total_fill_records} (env-pinned per campaign — 3732 on the H5-fixed harness), t={:?}",
         t0.elapsed()
     );
 
     // Mechanical asserts: dataset identity with the number under audit
-    // (0.826 / ECE 0.0289 were measured on this exact fill set — a
-    // deviation means the audit is describing a different dataset), plus
-    // dataset sanity. The Test-1(a)/3(b) integrity asserts live in
+    // (a deviation means the audit is describing a different dataset),
+    // plus dataset sanity. The Test-1(a)/3(b) integrity asserts live in
     // `audit_build_records` and have already held by reaching this line.
     // REWORK CAMPAIGN CONTRACT: the identity pin is env-carried
-    // (DTE_CONTROL_JSON key `fills`; FeatureRow-v2 campaign measures 581,
-    // committed post-fix number was 597) —
+    // (DTE_CONTROL_JSON key `fills` = 3732 on the H5-fixed harness) —
     // absent env → loud measure-and-print notice, no pin.
     control_pin().assert_fills(total_fill_records, "gate_pfill_audit");
     assert!(n_recs > 0, "empty audit dataset");
@@ -5175,9 +5545,9 @@ impl TfaRow {
 /// * `OFF` — [`QuoterCfg::prod`] verbatim (TFA `None`): the committed
 ///   control path. Mechanical asserts pin it: (a) a per-symbol rerun
 ///   determinism probe (bit-identical `SimReport`), (b) pooled fills /
-///   Sharpe == the `DTE_CONTROL_JSON` control (fills 581 / Sharpe
-///   −0.574, measured on frozen_v07 for the FeatureRow-v2 campaign;
-///   absent env → loud measure-and-print notice, no pin) — the TFA-OFF
+///   Sharpe == the `DTE_CONTROL_JSON` control (fills 3732 / `sharpe_trunc`
+///   −35.046 — this gate's truncate-to-shortest pooling, see the file
+///   header; absent env → loud measure-and-print notice, no pin) — the TFA-OFF
 ///   path must remain
 ///   bit-identical to the pre-TFA control.
 /// * `ON` — the same config with `tfa_markout_threshold = Some(0.0)` (the
@@ -5192,7 +5562,7 @@ impl TfaRow {
 ///
 /// ```sh
 /// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
-///   DTE_CONTROL_JSON='{"fills":581,"sharpe":-0.574}' \
+///   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
 ///   cargo test --release -j 2 --test gate_ridge_oos -- --ignored --nocapture gate_tfa_ab
 /// ```
 /// (run from the workspace root; NEVER `data/live` — a recorder is
@@ -5229,9 +5599,10 @@ fn gate_tfa_ab() {
     for (sym_dir, tick_raw) in SYMBOLS {
         println!("=== {sym_dir} ===");
         let files = sym_files(&root, sym_dir);
-        let (fold_specs, _huber_specs, _n_labeled, _events, mid_rows) =
+        let (fold_specs, _huber_specs, _n_labeled, n_rows, _events, mid_rows) =
             extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
         let windows: Vec<(i64, i64)> = fold_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let windows = active_windows(&windows, &mid_rows);
         let offset_ms = cal_offset_ms(&files);
         let mk = |cfg: QuoterCfg| {
             SignalQuoter::new(
@@ -5258,6 +5629,7 @@ fn gate_tfa_ab() {
             rep_off, rep_off2,
             "{sym_dir}: TFA-OFF determinism probe failed (rerun diverged)"
         );
+        assert_h5_feed_parity(&tele_off, n_rows, &format!("{sym_dir} TFA OFF"));
         let off_markouts = tele_off
             .tfa_markouts
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -5268,6 +5640,7 @@ fn gate_tfa_ab() {
 
         // ON arm.
         let (rep_on, tele_on) = run(on_cfg.clone());
+        assert_h5_feed_parity(&tele_on, n_rows, &format!("{sym_dir} TFA ON"));
         let on_markouts = tele_on
             .tfa_markouts
             .load(std::sync::atomic::Ordering::Relaxed);
@@ -5388,5 +5761,2204 @@ fn gate_tfa_ab() {
     assert!(off_pooled.fills > 0, "OFF arm never filled");
     assert!(on_pooled.fills > 0, "ON arm never filled");
     pin.assert_fills(off_pooled.fills, "gate_tfa_ab OFF");
-    pin.assert_sharpe(sharpe(&off_pooled.raw), "gate_tfa_ab OFF");
+    pin.assert_sharpe_trunc(sharpe(&off_pooled.raw), "gate_tfa_ab OFF");
+}
+
+/// Shorthand for the FeatureRow-v2 slot count.
+const ABL_N: usize = dte_alpha::features::N_FEATURES;
+
+/// One ablation arm: the FeatureRow-v2 slots the decision path keeps.
+struct AblVariant {
+    name: &'static str,
+    /// Kept slots, ascending — design-matrix order ([`dte_alpha::features::FEATURE_NAMES`] order).
+    keep: &'static [usize],
+}
+
+/// The 24 ablation arms; the table row is the index. Slots:
+/// 0 ofi_10 · 1 ofi_50 · 2 ofi_250 · 3 ofi_1000 · 4 imbalance_l1 · 5 cvd ·
+/// 6 trade_rate · 7 spread_ticks.
+///
+/// 0 = the untouched production vector (the control path); 1–8 leave-one-
+/// out (drop one slot); 9–16 leave-one-in (that slot alone); 17–22 groups
+/// (no OFI at all / no short OFI / no long OFI / tape only / book only /
+/// direction-agnostic); 23 = intercept only (no feature: the constant
+/// prediction — the reference every other arm has to beat).
+const ABL_VARIANTS: [AblVariant; 24] = [
+    AblVariant {
+        name: "full-8",
+        keep: &[0, 1, 2, 3, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "-ofi_10",
+        keep: &[1, 2, 3, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "-ofi_50",
+        keep: &[0, 2, 3, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "-ofi_250",
+        keep: &[0, 1, 3, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "-ofi_1000",
+        keep: &[0, 1, 2, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "-imb_l1",
+        keep: &[0, 1, 2, 3, 5, 6, 7],
+    },
+    AblVariant {
+        name: "-cvd",
+        keep: &[0, 1, 2, 3, 4, 6, 7],
+    },
+    AblVariant {
+        name: "-trade_rate",
+        keep: &[0, 1, 2, 3, 4, 5, 7],
+    },
+    AblVariant {
+        name: "-spread",
+        keep: &[0, 1, 2, 3, 4, 5, 6],
+    },
+    AblVariant {
+        name: "only ofi_10",
+        keep: &[0],
+    },
+    AblVariant {
+        name: "only ofi_50",
+        keep: &[1],
+    },
+    AblVariant {
+        name: "only ofi_250",
+        keep: &[2],
+    },
+    AblVariant {
+        name: "only ofi_1000",
+        keep: &[3],
+    },
+    AblVariant {
+        name: "only imb_l1",
+        keep: &[4],
+    },
+    AblVariant {
+        name: "only cvd",
+        keep: &[5],
+    },
+    AblVariant {
+        name: "only trade_rate",
+        keep: &[6],
+    },
+    AblVariant {
+        name: "only spread",
+        keep: &[7],
+    },
+    AblVariant {
+        name: "grp no-OFI",
+        keep: &[4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "grp no-OFI-short",
+        keep: &[2, 3, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "grp no-OFI-long",
+        keep: &[0, 1, 4, 5, 6, 7],
+    },
+    AblVariant {
+        name: "grp tape-only",
+        keep: &[5, 6],
+    },
+    AblVariant {
+        name: "grp book-only",
+        keep: &[0, 1, 2, 3, 4, 7],
+    },
+    AblVariant {
+        name: "grp dir-agnostic",
+        keep: &[6, 7],
+    },
+    AblVariant {
+        name: "intercept-only",
+        keep: &[],
+    },
+];
+
+/// Index of the untouched arm — the committed control path.
+const ABL_FULL: usize = 0;
+/// The fitted model kinds in table order: Ridge λ = 1 (the control model)
+/// and the Huber M-estimator (the Stage G parameters of `extract_and_fit`).
+const ABL_KINDS: [&str; 2] = ["ridge", "huber"];
+/// L2 comparison: paired circular block bootstrap, 60 s blocks, 2000
+/// resamples, fixed seed.
+const ABL_BLOCK: usize = 60;
+const ABL_DRAWS: u32 = 2000;
+const ABL_SEED: u64 = 0xAB1A;
+/// Family-wise 0.05 over the 23 comparisons of an arm against the full-8
+/// arm (Bonferroni: the bar is `ABL_ALPHA / 23`).
+const ABL_ALPHA: f64 = 0.05;
+
+/// The Bonferroni bar of the L2 comparison (`0.05 / 23`).
+fn abl_bar() -> f64 {
+    ABL_ALPHA / (ABL_VARIANTS.len() - 1) as f64
+}
+
+/// Median (even count → mean of the two central values) — the `lin.rs`
+/// convention; the reference of the Huber location step below.
+fn abl_median(v: &[f64]) -> f64 {
+    assert!(!v.is_empty(), "median of an empty sample");
+    let mut s = v.to_vec();
+    s.sort_by(f64::total_cmp);
+    let mid = s.len() / 2;
+    if s.len() % 2 == 1 {
+        s[mid]
+    } else {
+        (s[mid - 1] + s[mid]) / 2.0
+    }
+}
+
+/// The intercept-only Huber contract, spelled out: ONE robust-location step
+/// from `mean(y)` — `Σ wᵢyᵢ / Σ wᵢ` with `wᵢ = min(1, δ / |yᵢ − mean|)`,
+/// `δ = max(1.4826·MAD, 1e-4)`. `RidgeModel::fit_huber` on a single
+/// all-zero column has no slope to move, so its IRLS stops after the first
+/// sweep — exactly this value. NOT `mean(y)`: one outlier drags the mean
+/// (the intercept-only Ridge) and barely moves this.
+fn huber_location_step(y: &[f64]) -> f64 {
+    assert!(!y.is_empty(), "location of an empty sample");
+    let m = y.iter().sum::<f64>() / y.len() as f64;
+    let r: Vec<f64> = y.iter().map(|&v| v - m).collect();
+    let med = abl_median(&r);
+    let dev: Vec<f64> = r.iter().map(|v| (v - med).abs()).collect();
+    let delta = (1.4826 * abl_median(&dev)).max(dte_alpha::HUBER_DELTA_FLOOR);
+    let (mut wsum, mut bsum) = (0.0, 0.0);
+    for &yi in y {
+        let res = (yi - m).abs();
+        let w = if res > delta { delta / res } else { 1.0 };
+        wsum += w;
+        bsum += w * yi;
+    }
+    bsum / wsum
+}
+
+/// p-value text with a star when it clears the Bonferroni bar ([`abl_bar`]).
+fn p_flag(p: f64) -> String {
+    if p < abl_bar() {
+        format!("{p:.4}*")
+    } else {
+        format!("{p:.4}")
+    }
+}
+
+/// `Some(x)` → fixed-precision scientific text, `None` → `-`.
+fn fmt_opt_e(v: Option<f64>, prec: usize) -> String {
+    v.map_or("-".to_string(), |x| format!("{x:.prec$e}"))
+}
+
+/// `model.predict` on the KEEP-set projection of a full FeatureRow-v2
+/// vector — the ONE projection both the live decision path
+/// (`SignalQuoter::on_event`) and the offline L1 metrics use. Identity
+/// (`keep.len() == 8`) hands `predict` the untouched vector (bit-identical
+/// to the pre-ablation harness); the EMPTY set feeds the constant 0.0 to
+/// the zero-column intercept-only fits.
+fn predict_kept(model: &RidgeModel, x: &[f64; ABL_N], keep: &[usize]) -> f64 {
+    if keep.len() == ABL_N {
+        model.predict(x)
+    } else if keep.is_empty() {
+        model.predict(&[0.0])
+    } else {
+        let mut xp = [0.0f64; ABL_N];
+        for (t, &s) in keep.iter().enumerate() {
+            xp[t] = x[s];
+        }
+        model.predict(&xp[..keep.len()])
+    }
+}
+
+/// Row-major design matrix of the KEEP-set projection over the rows `idx`.
+/// Returns `(x, p)`: `p = keep.len()`, or `p = 1` with one all-zero column
+/// for the EMPTY keep set (the intercept-only reference: ridge puts weight
+/// 0 on a constant column and the intercept is exactly `mean(y)`).
+fn design_kept(labeled: &[LabeledRow], idx: &[usize], keep: &[usize]) -> (Vec<f64>, usize) {
+    let p = keep.len().max(1);
+    let mut x = vec![0.0f64; idx.len() * p];
+    for (r, &i) in idx.iter().enumerate() {
+        let f = &labeled[i].features;
+        for (t, &s) in keep.iter().enumerate() {
+            x[r * p + t] = f[s];
+        }
+    }
+    (x, p)
+}
+
+/// Streaming OOS co-moments of (prediction, label) — Welford's online
+/// algorithm (stable on the tiny 250 ms return labels), with merge (fold →
+/// symbol → pooled) and the plain error / direction side-sums.
+#[derive(Clone, Default)]
+struct OosAcc {
+    n: u64,
+    mx: f64,
+    my: f64,
+    m2x: f64,
+    m2y: f64,
+    cxy: f64,
+    /// `Σ(y − pred)²`
+    sse: f64,
+    /// `Σ|signal_raw|` and its max, `signal_raw = pred · mid_raw`.
+    s_abs_sig: f64,
+    max_abs_sig: f64,
+    /// Position-free direction census at the prod α2 thresholds:
+    /// `[bid-only, ask-only, neutral, dead-band]` (see [`dir_bucket`]).
+    dir: [u64; 4],
+}
+
+/// Position-free direction bucket of a raw signal under the prod quoter
+/// rule (`want_bid = sig > thr/α`, `want_ask = sig < −thr/α`; the
+/// `|sig| ≤ thr` band quotes the inventory-reducing side only — nothing
+/// when flat; `thr/α < |sig| ≤ thr` quotes nothing at any position).
+fn dir_bucket(sig_raw: f64, thr_eff: f64) -> usize {
+    if sig_raw > thr_eff {
+        0
+    } else if sig_raw < -thr_eff {
+        1
+    } else {
+        2
+    }
+}
+
+impl OosAcc {
+    /// Co-moment update only (the univariate feature-IC census uses it).
+    fn push_xy(&mut self, x: f64, y: f64) {
+        self.n += 1;
+        let n = self.n as f64;
+        let dx = x - self.mx;
+        let dy = y - self.my;
+        self.mx += dx / n;
+        self.my += dy / n;
+        self.m2x += dx * (x - self.mx);
+        self.m2y += dy * (y - self.my);
+        self.cxy += dx * (y - self.my);
+    }
+
+    /// Full update: prediction, label, raw signal and its bucket.
+    fn push(&mut self, pred: f64, y: f64, sig_raw: f64, bucket: usize) {
+        self.push_xy(pred, y);
+        self.sse += (y - pred).powi(2);
+        self.s_abs_sig += sig_raw.abs();
+        self.max_abs_sig = self.max_abs_sig.max(sig_raw.abs());
+        self.dir[bucket] += 1;
+    }
+
+    /// Chan–Golub–LeVeque parallel merge of `o` into `self`.
+    fn merge(&mut self, o: &OosAcc) {
+        if o.n == 0 {
+            return;
+        }
+        if self.n == 0 {
+            *self = o.clone();
+            return;
+        }
+        let (na, nb) = (self.n as f64, o.n as f64);
+        let n = na + nb;
+        let dx = o.mx - self.mx;
+        let dy = o.my - self.my;
+        self.cxy += o.cxy + dx * dy * na * nb / n;
+        self.m2x += o.m2x + dx * dx * na * nb / n;
+        self.m2y += o.m2y + dy * dy * na * nb / n;
+        self.mx += dx * nb / n;
+        self.my += dy * nb / n;
+        self.n += o.n;
+        self.sse += o.sse;
+        self.s_abs_sig += o.s_abs_sig;
+        self.max_abs_sig = self.max_abs_sig.max(o.max_abs_sig);
+        for k in 0..4 {
+            self.dir[k] += o.dir[k];
+        }
+    }
+
+    /// Pearson IC — `None` when either side is constant (e.g. the
+    /// intercept-only prediction WITHIN one fold).
+    fn ic(&self) -> Option<f64> {
+        if self.n < 2 || self.m2x <= 0.0 || self.m2y <= 0.0 {
+            return None;
+        }
+        Some(self.cxy / (self.m2x * self.m2y).sqrt())
+    }
+
+    /// OOS R² against the OOS label mean: `1 − SSE / SST`.
+    fn r2(&self) -> Option<f64> {
+        if self.n < 2 || self.m2y <= 0.0 {
+            return None;
+        }
+        Some(1.0 - self.sse / self.m2y)
+    }
+}
+
+/// Mean over the finite entries, with the t-statistic `mean / (sd / √k)`
+/// (`None` t when fewer than 2 finite entries).
+fn ic_mean_t(v: &[Option<f64>]) -> (Option<f64>, Option<f64>) {
+    let xs: Vec<f64> = v.iter().flatten().copied().collect();
+    let k = xs.len();
+    if k < 2 {
+        return (xs.first().copied(), None);
+    }
+    let m = xs.iter().sum::<f64>() / k as f64;
+    let var = xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (k - 1) as f64;
+    (Some(m), Some(m / (var / k as f64).sqrt()))
+}
+
+/// `Some(x)` → fixed-precision text, `None` → `-`.
+fn fmt_opt(v: Option<f64>, prec: usize) -> String {
+    v.map_or("-".to_string(), |x| format!("{x:.prec$}"))
+}
+
+// --- ADR-0007 G2: HORIZON ECONOMICS of the existing signal -------------------
+//
+// RESCUE NOTE (2026-12-27): this section is the verbatim text of the lost
+// local commit 5d21008, restored from the session transcript. It relies on
+// the file-level import `WfFold` (gate_ridge_oos.edits.md, E2a) and on the
+// helpers `OosAcc` / `ic_mean_t` / `fmt_opt` / `NO_DATA_GAP_MS`
+// (ablation_helpers.rs, h6_active_windows.rs).
+//
+// The horizon-extension track (ADR-0007) rests on one hypothesis: the fee
+// per round trip is fixed while the move over the horizon grows ≈ √t, so
+// at SOME horizon the predicted move clears the fee hurdle. This gate
+// measures that on the EXISTING FeatureRow-v2 signal, offline (no sim),
+// before any SMC feature is built — the cheapest falsifier of the track.
+//
+// * **Decision cadence:** the first feature row of every second.
+// * **Label:** mid return to the FIRST row at/after `t + h` for
+//   `h ∈ {250 ms … 15 min}` (the `label_rows` pairing rule). A decision is
+//   dropped when that partner is missing or later than `h + 5 s` — a label
+//   never spans a recorder outage — and so is the first 5 min of every
+//   active segment (momentum warm-up). See [`hz_rows`].
+// * **Walk-forward:** purged WF on the cadence stream (train 4 h, test 1 h,
+//   embargo 1 s + `h`), Ridge λ = 1. Plus the cross-day scheme
+//   (`cross_day_walk_forward`: train on ALL rows before the test day) —
+//   the day-1 → day-2 honesty read.
+// * **Per horizon and variant:** OOS IC (t over folds), R², mean |label| and
+//   mean |prediction| in bps, and the TAIL statistics that decide fees.
+//   A tail decision is one whose |prediction| clears the round-trip fee
+//   hurdle; `net` = mean signed realized move of the tail − hurdle (bps) —
+//   what a PERFECT passive entry would earn per round trip BEFORE adverse
+//   selection: an upper bound. The tail t-statistic is taken over
+//   non-overlapping `h`-long time blocks (labels of neighbouring decisions
+//   overlap at long horizons — a per-decision t would overstate it).
+// * **Variants:** `L2` (the 8 production slots), `MOM` (past 1-min and
+//   5-min mid return — do longer horizons carry structure the L2 slots do
+//   not?), `L2+MOM` (the lift from adding momentum).
+//
+// All verdicts PRINTED. Numbers are pooled over symbols in bps (a fee is a
+// share of notional — ticks of different symbols do not add up).
+//
+// ```sh
+// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+//   cargo test --release -j 2 -p dte-alpha --test gate_ridge_oos -- --ignored --nocapture gate_horizon_economics
+// ```
+
+/// Label horizons (ms): the production 250 ms, then ×4 steps to 15 min.
+const HZ_HORIZONS_MS: [i64; 6] = [250, 1_000, 10_000, 60_000, 300_000, 900_000];
+/// Purged-WF windows on the 1-second cadence stream.
+const HZ_TRAIN_S: usize = 4 * 3_600;
+const HZ_TEST_S: usize = 3_600;
+const HZ_EMBARGO_MS: i64 = 1_000;
+/// A label partner later than `h + this` means "no data" — decision dropped.
+const HZ_STALE_MS: i64 = 5_000;
+/// Momentum warm-up at the start of every active segment.
+const HZ_WARMUP_MS: i64 = 300_000;
+const HZ_N_L2: usize = dte_alpha::features::N_FEATURES;
+const HZ_N_X: usize = HZ_N_L2 + 2;
+/// `(name, first slot, end slot)` of the design matrix.
+const HZ_VARIANTS: [(&str, usize, usize); 3] = [
+    ("L2", 0, HZ_N_L2),
+    ("MOM", HZ_N_L2, HZ_N_X),
+    ("L2+MOM", 0, HZ_N_X),
+];
+/// Round-trip fee hurdles in bps (`venue.md` §2): VIP0 m/m 2×0.020 %, VIP3
+/// m/m 2×0.014 %, Pro-1 m/m 2×(−0.02 %) — a rebate, so a negative hurdle.
+const HZ_HURDLES_BPS: [(&str, f64); 3] = [("VIP0", 4.0), ("VIP3", 2.8), ("Pro-1", -4.0)];
+/// The two walk-forward schemes: purged sliding WF and cross-day.
+const HZ_SCHEMES: [&str; 2] = ["purgedWF", "xday"];
+/// Shares of decisions with the largest |prediction| in the quantile readout.
+const HZ_TOP_Q: [f64; 2] = [0.10, 0.01];
+/// A fee-clearing tail must cover at least this share of decisions (0.1 % of
+/// seconds ≈ 864 decisions a day) with net > 0 and block-t above the bar.
+const HZ_MIN_COVER_PCT: f64 = 0.1;
+const HZ_T_BAR: f64 = 3.0;
+/// "Tail decision" level of the required-IC scale: the IC at which a 2σ
+/// prediction just clears the hurdle (`IC = hurdle / (2σ_y)`).
+const HZ_TAIL_SIGMA: f64 = 2.0;
+
+/// One decision row of the cadence stream: `(ts_ms, mid, v2 slots)`.
+type HzCad = (i64, f64, [f64; HZ_N_L2]);
+/// One OOS decision of the readout cloud: `(ts_ms, prediction bps, label bps)`.
+type HzObs = (i64, f64, f64);
+
+/// One labeled decision: `[FeatureRow-v2 ×8, mom_1m, mom_5m]` → forward return.
+struct HzRow {
+    ts_ms: i64,
+    label: f64,
+    x: [f64; HZ_N_X],
+}
+
+/// Accumulated OOS statistics of one (horizon, scheme, variant).
+#[derive(Clone, Default)]
+struct HzAcc {
+    ic: OosAcc,
+    /// `Σ(y − pred)²` — [`OosAcc`] tracks it only in its full `push`.
+    sse: f64,
+    /// Every OOS decision — the tail readout needs the whole cloud.
+    cloud: Vec<HzObs>,
+    fold_ic: Vec<Option<f64>>,
+}
+
+impl HzAcc {
+    /// One OOS decision (raw return units in, bps stored).
+    fn push(&mut self, ts_ms: i64, pred: f64, y: f64) {
+        self.ic.push_xy(pred, y);
+        self.sse += (y - pred).powi(2);
+        self.cloud.push((ts_ms, pred * 1e4, y * 1e4));
+    }
+
+    /// Fold → symbol → pooled.
+    fn merge(&mut self, o: HzAcc) {
+        self.ic.merge(&o.ic);
+        self.sse += o.sse;
+        self.cloud.extend(o.cloud);
+        self.fold_ic.extend(o.fold_ic);
+    }
+
+    /// OOS R² against the OOS label mean.
+    fn r2(&self) -> Option<f64> {
+        (self.ic.n >= 2 && self.ic.m2y > 0.0).then(|| 1.0 - self.sse / self.ic.m2y)
+    }
+}
+
+/// Decision rows for horizon `h` (see the section doc): the 1-second cadence
+/// stream + the full-archive `(ts, mid)` series that supplies the labels.
+fn hz_rows(cad: &[HzCad], all_mid: &[(i64, f64)], h: i64) -> Vec<HzRow> {
+    let mut rows = Vec::with_capacity(cad.len());
+    let Some(&(first_ts, _, _)) = cad.first() else {
+        return rows;
+    };
+    // Momentum look-back cursors: the first cadence row at/after t − 60 s / 5 min.
+    let (mut k1, mut k5) = (0usize, 0usize);
+    let (mut seg0, mut prev_ts) = (first_ts, first_ts);
+    for (i, &(t, mid, slots)) in cad.iter().enumerate() {
+        if i > 0 && t - prev_ts > NO_DATA_GAP_MS {
+            seg0 = t;
+            k1 = i;
+            k5 = i;
+        }
+        prev_ts = t;
+        if t - seg0 < HZ_WARMUP_MS {
+            continue;
+        }
+        while cad[k1].0 < t - 60_000 {
+            k1 += 1;
+        }
+        while cad[k5].0 < t - 300_000 {
+            k5 += 1;
+        }
+        let j = all_mid.partition_point(|r| r.0 < t + h);
+        // No partner, or the partner sits behind a no-data stall: unlabeled.
+        let Some(&(partner_ts, future_mid)) = all_mid.get(j).filter(|r| r.0 <= t + h + HZ_STALE_MS)
+        else {
+            continue;
+        };
+        debug_assert!(partner_ts >= t + h, "label partner must be at/after t + h");
+        let mut x = [0.0; HZ_N_X];
+        x[..HZ_N_L2].copy_from_slice(&slots);
+        x[HZ_N_L2] = mid / cad[k1].1 - 1.0;
+        x[HZ_N_L2 + 1] = mid / cad[k5].1 - 1.0;
+        rows.push(HzRow {
+            ts_ms: t,
+            label: (future_mid - mid) / mid,
+            x,
+        });
+    }
+    rows
+}
+
+/// Fit + evaluate one variant (`x[p_from..p_to]`) over ready-made folds.
+fn hz_eval(rows: &[HzRow], folds: &[WfFold], p_from: usize, p_to: usize) -> HzAcc {
+    let p = p_to - p_from;
+    let mut acc = HzAcc::default();
+    for fold in folds {
+        let n = fold.train_idx.len();
+        let mut x = Vec::with_capacity(n * p);
+        let mut y = Vec::with_capacity(n);
+        for &i in &fold.train_idx {
+            x.extend_from_slice(&rows[i].x[p_from..p_to]);
+            y.push(rows[i].label);
+        }
+        let model = RidgeModel::fit_ridge(&x, &y, n, p, 1.0);
+        let mut fa = HzAcc::default();
+        for &i in &fold.test_idx {
+            fa.push(
+                rows[i].ts_ms,
+                model.predict(&rows[i].x[p_from..p_to]),
+                rows[i].label,
+            );
+        }
+        acc.fold_ic.push(fa.ic.ic());
+        acc.merge(fa);
+    }
+    acc
+}
+
+/// `(cover % of all decisions, `(mean signed realized move bps, block-t)`)`
+/// of a selection — `None` statistics when it spans fewer than 2 blocks.
+/// The t-statistic is over non-overlapping `block_ms` time blocks of
+/// block-mean payoffs: neighbouring labels overlap at long horizons, so a
+/// per-decision t would overstate the evidence.
+fn hz_stat(sel: &[HzObs], n_all: usize, block_ms: i64) -> (f64, Option<(f64, f64)>) {
+    let n = sel.len();
+    let cover = 100.0 * n as f64 / n_all.max(1) as f64;
+    let mut signed: Vec<(i64, f64)> = sel
+        .iter()
+        .map(|&(ts, p, y)| (ts.div_euclid(block_ms), p.signum() * y))
+        .collect();
+    signed.sort_unstable_by_key(|&(b, _)| b);
+    let mut block_means: Vec<f64> = Vec::new();
+    let mut i = 0;
+    while i < signed.len() {
+        let b = signed[i].0;
+        let (mut sum, mut cnt) = (0.0, 0usize);
+        while i < signed.len() && signed[i].0 == b {
+            sum += signed[i].1;
+            cnt += 1;
+            i += 1;
+        }
+        block_means.push(sum / cnt as f64);
+    }
+    let k = block_means.len();
+    if k < 2 {
+        return (cover, None);
+    }
+    let mean = signed.iter().map(|s| s.1).sum::<f64>() / n as f64;
+    let block_mean = block_means.iter().sum::<f64>() / k as f64;
+    let var = block_means
+        .iter()
+        .map(|m| (m - block_mean).powi(2))
+        .sum::<f64>()
+        / (k - 1) as f64;
+    let t = block_mean / (var / k as f64).sqrt().max(1e-12);
+    (cover, Some((mean, t)))
+}
+
+/// `cover% / net bps after the hurdle (block-t)` text of a tail statistic.
+fn hz_fmt(stat: (f64, Option<(f64, f64)>), hurdle_bps: f64) -> String {
+    let (cover, st) = stat;
+    st.map_or(format!("{cover:.2}% net -"), |(m, t)| {
+        let net = m - hurdle_bps;
+        format!("{cover:.2}% net {net:+.2} (t {t:.1})")
+    })
+}
+
+/// The `q` share of decisions with the largest |prediction|.
+fn hz_top(cloud: &[HzObs], q: f64) -> Vec<HzObs> {
+    let mut by_abs = cloud.to_vec();
+    by_abs.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()));
+    by_abs.truncate((by_abs.len() as f64 * q) as usize);
+    by_abs
+}
+
+/// UTC calendar date of an epoch-ms timestamp (proleptic Gregorian).
+fn hz_date(ts_ms: i64) -> String {
+    let z = ts_ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Mean |prediction| of a selection (bps).
+fn hz_mean_abs_pred(sel: &[HzObs]) -> f64 {
+    sel.iter().map(|o| o.1.abs()).sum::<f64>() / sel.len().max(1) as f64
+}
+
+/// ADR-0007 G2 — see the section doc above. All verdicts PRINTED.
+#[test]
+#[ignore = "HORIZON ECONOMICS — needs the FROZEN archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
+fn gate_horizon_economics() {
+    use dte_alpha::validation::cross_day_walk_forward;
+    let t0 = std::time::Instant::now();
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
+    );
+    // `[scheme][horizon][variant]`, pooled over symbols.
+    let blank = || {
+        HZ_HORIZONS_MS
+            .iter()
+            .map(|_| HZ_VARIANTS.iter().map(|_| HzAcc::default()).collect())
+            .collect::<Vec<Vec<HzAcc>>>()
+    };
+    let mut pooled: Vec<Vec<Vec<HzAcc>>> = HZ_SCHEMES.iter().map(|_| blank()).collect();
+    // `[symbol][horizon][variant]` — the cross-symbol consistency read.
+    let mut sym_ic: Vec<Vec<Vec<Option<f64>>>> = SYMBOLS
+        .iter()
+        .map(|_| {
+            HZ_HORIZONS_MS
+                .iter()
+                .map(|_| vec![None; HZ_VARIANTS.len()])
+                .collect()
+        })
+        .collect();
+
+    for (si, &(sym_dir, tick_raw)) in SYMBOLS.iter().enumerate() {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        let extraction = extract_archive(&files, &sym_fcfg(tick_raw)).expect("archive extraction");
+        assert_eq!(extraction.stats.crc_failures, 0);
+        let all_mid: Vec<(i64, f64)> = extraction.rows.iter().map(|r| (r.ts_ms, r.mid)).collect();
+        assert!(
+            all_mid.windows(2).all(|w| w[0].0 <= w[1].0),
+            "mid series must be ts-nondecreasing (partition-point contract)"
+        );
+        let mut cad: Vec<HzCad> = Vec::with_capacity(all_mid.len() / 8);
+        let mut last_sec = i64::MIN;
+        for r in &extraction.rows {
+            let s = r.ts_ms.div_euclid(1000);
+            if s != last_sec {
+                cad.push((r.ts_ms, r.mid, r.feature_vector()));
+                last_sec = s;
+            }
+        }
+        drop(extraction);
+        let (last_mid, tpu) = {
+            let c = cad.last().expect("archive has feature rows");
+            (c.1, c.1 * PRICE_SCALE as f64 / tick_raw as f64)
+        };
+        println!(
+            "  {} rows → {} cadence decisions; one passive fill costs VIP0 {:.2} / VIP3 {:.2} ticks at the last mid {}",
+            all_mid.len(),
+            cad.len(),
+            2.0e-4 * tpu,
+            1.4e-4 * tpu,
+            last_mid
+        );
+
+        for (hi, &h) in HZ_HORIZONS_MS.iter().enumerate() {
+            let rows = hz_rows(&cad, &all_mid, h);
+            // The fold builders key on `ts_ms` only — the features and the
+            // label live in `rows`.
+            let view: Vec<LabeledRow> = rows
+                .iter()
+                .map(|r| LabeledRow {
+                    ts_ms: r.ts_ms,
+                    mid: 0.0,
+                    features: [0.0; HZ_N_L2],
+                    label: r.label,
+                })
+                .collect();
+            let sliding = purged_walk_forward(
+                &view,
+                WfConfig {
+                    train_rows: HZ_TRAIN_S,
+                    test_rows: HZ_TEST_S,
+                    embargo_ms: HZ_EMBARGO_MS,
+                    label_horizon_ms: h,
+                },
+            );
+            let xday = cross_day_walk_forward(&view, 0, 0, HZ_EMBARGO_MS, h);
+            let days: Vec<String> = xday
+                .iter()
+                .filter_map(|f| f.test_idx.first())
+                .map(|&i| hz_date(rows[i].ts_ms))
+                .collect();
+            println!(
+                "  h={h:>7} ms: {} decisions, {} sliding folds, {} cross-day folds (test days: {})",
+                rows.len(),
+                sliding.len(),
+                xday.len(),
+                days.join(", ")
+            );
+            for (sci, folds) in [&sliding, &xday].into_iter().enumerate() {
+                for (vi, &(_, a, b)) in HZ_VARIANTS.iter().enumerate() {
+                    let acc = hz_eval(&rows, folds, a, b);
+                    sym_ic[si][hi][vi] = acc.ic.ic();
+                    pooled[sci][hi][vi].merge(acc);
+                }
+            }
+        }
+    }
+
+    // --- pooled readout ---------------------------------------------------
+    println!(
+        "=== HORIZON ECONOMICS (FeatureRow v2 · Ridge λ=1 · 1 s cadence · pooled 3 symbols, bps) ==="
+    );
+    println!(
+        "per line: IC (t over folds) | R2 | mean|label|, mean|pred| bps | per fee tier: share of decisions whose |pred| clears the round-trip hurdle, net = mean signed realized move − hurdle (block-t) | top-|pred| quantiles"
+    );
+    for (sci, scheme) in HZ_SCHEMES.iter().enumerate() {
+        for (hi, &h) in HZ_HORIZONS_MS.iter().enumerate() {
+            for (vi, &(name, _, _)) in HZ_VARIANTS.iter().enumerate() {
+                let a = &pooled[sci][hi][vi];
+                let n = a.cloud.len();
+                let (s_abs_y, s_abs_p) = a.cloud.iter().fold((0.0, 0.0), |(sy, sp), &(_, p, y)| {
+                    (sy + y.abs(), sp + p.abs())
+                });
+                let per_decision = |v: f64| if n > 0 { v / n as f64 } else { f64::NAN };
+                println!(
+                    "{scheme:<8} h={h:>7} ms {name:<6} n={n:>8}  IC={} t={}  R2={}  |y|={:.3} |p|={:.3} bps",
+                    fmt_opt(a.ic.ic(), 4),
+                    fmt_opt(ic_mean_t(&a.fold_ic).1, 1),
+                    fmt_opt(a.r2(), 5),
+                    per_decision(s_abs_y),
+                    per_decision(s_abs_p)
+                );
+                let tails: Vec<String> = HZ_HURDLES_BPS
+                    .iter()
+                    .map(|&(tier, hurdle)| {
+                        let sel: Vec<HzObs> = a
+                            .cloud
+                            .iter()
+                            .copied()
+                            .filter(|o| o.1.abs() >= hurdle)
+                            .collect();
+                        format!("{tier} {}", hz_fmt(hz_stat(&sel, n, h.max(1_000)), hurdle))
+                    })
+                    .collect();
+                let tops: Vec<String> = HZ_TOP_Q
+                    .iter()
+                    .map(|&q| {
+                        let sel = hz_top(&a.cloud, q);
+                        let net = |hurdle: f64| hz_fmt(hz_stat(&sel, n, h.max(1_000)), hurdle);
+                        format!(
+                            "top{:.0}% |p|={:.3}: VIP0 {} VIP3 {}",
+                            100.0 * q,
+                            hz_mean_abs_pred(&sel),
+                            net(4.0),
+                            net(2.8)
+                        )
+                    })
+                    .collect();
+                println!(
+                    "         tails: {} | {}",
+                    tails.join(" | "),
+                    tops.join(" | ")
+                );
+            }
+        }
+    }
+
+    // --- verdict (printed) -------------------------------------------------
+    println!("=== G2 VERDICT (sliding purged WF) — does the EXISTING signal predict fee-clearing moves? ===");
+    println!(
+        "fee-clearing tail = decisions with |pred| ≥ hurdle: cover ≥ {HZ_MIN_COVER_PCT} %, net > 0, block-t > {HZ_T_BAR}"
+    );
+    let mut clearing: Vec<String> = Vec::new();
+    for (hi, &h) in HZ_HORIZONS_MS.iter().enumerate() {
+        let base = &pooled[0][hi][0];
+        let n = base.cloud.len();
+        let sd_y = (base.ic.m2y / (n.saturating_sub(1)).max(1) as f64).sqrt() * 1e4;
+        let need: Vec<String> = HZ_HURDLES_BPS[..2]
+            .iter()
+            .map(|&(tier, hurdle)| format!("{tier} {:.3}", hurdle / (HZ_TAIL_SIGMA * sd_y)))
+            .collect();
+        let mut flags: Vec<String> = Vec::new();
+        for &vi in &[0usize, 2] {
+            for &(tier, hurdle) in &HZ_HURDLES_BPS[..2] {
+                let cloud = &pooled[0][hi][vi].cloud;
+                let sel: Vec<HzObs> = cloud
+                    .iter()
+                    .copied()
+                    .filter(|o| o.1.abs() >= hurdle)
+                    .collect();
+                let (cover, st) = hz_stat(&sel, cloud.len(), h.max(1_000));
+                if cover >= HZ_MIN_COVER_PCT
+                    && st.is_some_and(|(m, t)| m - hurdle > 0.0 && t > HZ_T_BAR)
+                {
+                    flags.push(format!("{}@{tier}", HZ_VARIANTS[vi].0));
+                }
+            }
+        }
+        println!(
+            "  h={h:>7} ms: σy={sd_y:.2} bps → IC needed for a 2σ prediction to clear {} | actual IC L2 {} L2+MOM {} | fee-clearing tails: {}",
+            need.join(" / "),
+            fmt_opt(base.ic.ic(), 4),
+            fmt_opt(pooled[0][hi][2].ic.ic(), 4),
+            if flags.is_empty() { "none".to_string() } else { flags.join(", ") }
+        );
+        clearing.extend(flags.into_iter().map(|f| format!("h={h} ms {f}")));
+    }
+    if clearing.is_empty() {
+        println!(
+            "SUMMARY: the existing signal predicts NO fee-clearing move at any horizon 250 ms – 15 min on the VIP0 and VIP3 legs → the track's premise must come from structure ABSENT in the L2 slots (G3/G4): a new feature set has to reach the IC-needed column"
+        );
+    } else {
+        println!(
+            "SUMMARY: fee-clearing tails at {} — confirm on the sim harness (G5) before anything else",
+            clearing.join(", ")
+        );
+    }
+    println!(
+        "IC by symbol (sliding purged WF; columns = horizons {} ms):",
+        HZ_HORIZONS_MS
+            .iter()
+            .map(|h| h.to_string())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    );
+    for (si, &(sym_dir, _)) in SYMBOLS.iter().enumerate() {
+        for (vi, &(name, _, _)) in HZ_VARIANTS.iter().enumerate() {
+            println!(
+                "  {sym_dir} {name:<6} {}",
+                (0..HZ_HORIZONS_MS.len())
+                    .map(|hi| fmt_opt(sym_ic[si][hi][vi], 4))
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            );
+        }
+    }
+    println!("total t={:?}", t0.elapsed());
+}
+
+#[test]
+fn hz_rows_drop_warmup_and_never_label_across_a_stall() {
+    // 1 s cadence: segment 1 = [0, 1000] s, a 120 s no-data stall,
+    // segment 2 = [1120, 1519] s; mid = 100 + 0.001·t.
+    let ts = |s: i64| s * 1000;
+    let mid = |s: i64| 100.0 + 0.001 * s as f64;
+    let sec: Vec<i64> = (0..=1000).chain(1120..=1519).collect();
+    let cad: Vec<HzCad> = sec
+        .iter()
+        .map(|&s| (ts(s), mid(s), [s as f64; HZ_N_L2]))
+        .collect();
+    let all_mid: Vec<(i64, f64)> = sec.iter().map(|&s| (ts(s), mid(s))).collect();
+    let rows = hz_rows(&cad, &all_mid, 10_000);
+
+    // Segment 1 keeps [300, 990] s (5-min warm-up; a partner at t + 10 s must
+    // still be inside the segment), segment 2 keeps [1420, 1509] s.
+    assert_eq!(rows.len(), 691 + 90);
+    assert!(rows.iter().all(|r| {
+        let s = r.ts_ms / 1000;
+        (300..=990).contains(&s) || (1420..=1509).contains(&s)
+    }));
+    assert_eq!(rows[0].ts_ms, ts(300));
+    assert_eq!(rows[690].ts_ms, ts(990));
+    assert_eq!(rows[691].ts_ms, ts(1420));
+    assert_eq!(rows[780].ts_ms, ts(1509));
+
+    // Label = mid return to the first row at/after t + 10 s.
+    let want = |s: i64| (mid(s + 10) - mid(s)) / mid(s);
+    assert!((rows[0].label - want(300)).abs() < 1e-15);
+    assert!((rows[780].label - want(1509)).abs() < 1e-15);
+    assert_eq!(rows[0].x[..HZ_N_L2], [300.0; HZ_N_L2]);
+
+    // Momentum looks back INSIDE the row's own segment: 1-min / 5-min returns.
+    assert!((rows[0].x[HZ_N_L2] - (mid(300) / mid(240) - 1.0)).abs() < 1e-15);
+    assert!((rows[0].x[HZ_N_L2 + 1] - (mid(300) / mid(0) - 1.0)).abs() < 1e-15);
+    assert!((rows[691].x[HZ_N_L2] - (mid(1420) / mid(1360) - 1.0)).abs() < 1e-15);
+    assert!((rows[691].x[HZ_N_L2 + 1] - (mid(1420) / mid(1120) - 1.0)).abs() < 1e-15);
+}
+
+#[test]
+fn hz_tail_stat_matches_a_hand_counted_case() {
+    // Signed payoffs (sign(pred)·y): +1, +2, −1, +1, −7; blocks of 10 s.
+    let cloud: Vec<HzObs> = vec![
+        (0, 5.0, 1.0),
+        (1_000, 5.0, 2.0),
+        (10_000, -5.0, 1.0),
+        (11_000, 5.0, 1.0),
+        (20_000, 0.5, -7.0),
+    ];
+    // VIP0 hurdle 4.0 bps keeps the four |pred| = 5 decisions: mean +0.75,
+    // block means 1.5 / 0.0 → bm 0.75, var 1.125, se √(1.125/2) = 0.75, t = 1.
+    let sel: Vec<HzObs> = cloud.iter().copied().filter(|o| o.1.abs() >= 4.0).collect();
+    let (cover, st) = hz_stat(&sel, cloud.len(), 10_000);
+    assert_eq!(sel.len(), 4);
+    assert!((cover - 80.0).abs() < 1e-12);
+    let (m, t) = st.expect("two blocks");
+    assert!((m - 0.75).abs() < 1e-12);
+    assert!((t - 1.0).abs() < 1e-9);
+    assert_eq!(hz_fmt((cover, st), 4.0), "80.00% net -3.25 (t 1.0)");
+
+    // A rebate tier (hurdle −4) keeps every decision: mean −0.8.
+    let (cover_all, all) = hz_stat(&cloud, cloud.len(), 10_000);
+    assert!((cover_all - 100.0).abs() < 1e-12);
+    assert!((all.expect("three blocks").0 + 0.8).abs() < 1e-12);
+
+    // Largest-60 % |pred|: the three |pred| = 5 decisions → signed +1, +2,
+    // −1 (mean 2/3); block means 1.5 / −1.0 → bm 0.25, var 3.125,
+    // se √(3.125/2) = 1.25, t = 0.2.
+    let top = hz_top(&cloud, 0.6);
+    assert!((hz_mean_abs_pred(&top) - 5.0).abs() < 1e-12);
+    let (_, st) = hz_stat(&top, cloud.len(), 10_000);
+    let (m, t) = st.expect("two blocks");
+    assert!((m - 2.0 / 3.0).abs() < 1e-12);
+    assert!((t - 0.2).abs() < 1e-9);
+    assert_eq!(hz_fmt(hz_stat(&[], 5, 1_000), 4.0), "0.00% net -");
+}
+
+// --- FEATURE ABLATION (2026-12-12): which slots carry the economic loss? -----
+//
+// The H5 re-measure left every economic gate negative after fees. The
+// ablation asks WHERE the loss lives by cutting the feature vector: every
+// arm decides on a KEEP-set projection of the FeatureRow-v2 slots
+// ([`ABL_VARIANTS`]) through the ONE projection both the live decision path
+// (`SignalQuoter::feat_keep`) and the offline metrics share ([`predict_kept`]).
+// Three levels, cheapest first:
+//
+// * **L0** — univariate IC of each raw slot against the 250 ms label over
+//   the OOS rows (no fit).
+// * **L1** — offline OOS fits on the projection (Ridge λ = 1 and Huber, the
+//   Stage G parameters): pooled IC, R², mean |signal| in ticks and the
+//   position-free direction census at the production α2 thresholds.
+// * **L2** — the production α2 quoter on the fold models of each arm, one
+//   simulator pass per symbol: raw / capture Sharpe, fills and the quoter's
+//   own direction census. Pooled CONCAT at full length (the main-gate
+//   convention); a paired circular block bootstrap compares every arm with
+//   the full-8 arm and with zero (Bonferroni 0.05 / 23).
+//
+// The intercept-only arm is the reference: a constant prediction quotes the
+// inventory-reducing side only — an arm that does not beat it after fees
+// has no economic content, whatever its IC.
+//
+// All verdicts PRINTED. Mechanical asserts: the H5 feed-parity guard on
+// every pass, the intercept-only contracts (Ridge intercept = mean(y) bit
+// for bit; Huber intercept = one robust-location step), and the CONTROL
+// CHECK — the untouched Ridge arm must reproduce `DTE_CONTROL_JSON`
+// (`fills`; `sharpe` under the concat pooling; `sharpe_trunc` under the
+// truncate-to-shortest pooling — the file header).
+//
+// ```sh
+// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+//   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
+//   cargo test --release -j 2 -p dte-alpha --test gate_ridge_oos -- --ignored --nocapture gate_feature_ablation
+// ```
+
+/// Per-symbol L2 result of one arm — one simulator pass.
+struct AblRun {
+    /// Symbol index ([`SYMBOLS`] order).
+    sym: usize,
+    /// Per-second raw PnL inside the active OOS windows.
+    raw: Vec<f64>,
+    /// Position-neutral capture series, aligned with `raw`.
+    cap: Vec<f64>,
+    fills: usize,
+    /// The quoter's direction census of its decision calls:
+    /// `[bid only, ask only, both, none]` (cf. [`Tele::dir_bid_only`]).
+    dir: [i64; 4],
+}
+
+/// L2 result of one arm pooled over the symbols.
+struct PooledArm {
+    /// CONCAT at full length — the bootstrap input (main-gate convention).
+    raw: Vec<f64>,
+    /// CONCAT at full length, aligned with `raw`.
+    cap: Vec<f64>,
+    fills: usize,
+    /// Sum of the per-symbol direction censuses.
+    dir: [i64; 4],
+}
+
+impl PooledArm {
+    /// Concatenate the per-symbol runs of one arm (symbol order).
+    fn concat(runs: &[AblRun]) -> PooledArm {
+        let mut arm = PooledArm {
+            raw: Vec::new(),
+            cap: Vec::new(),
+            fills: 0,
+            dir: [0; 4],
+        };
+        for r in runs {
+            arm.raw.extend_from_slice(&r.raw);
+            arm.cap.extend_from_slice(&r.cap);
+            arm.fills += r.fills;
+            for (a, d) in arm.dir.iter_mut().zip(r.dir) {
+                *a += d;
+            }
+        }
+        arm
+    }
+}
+
+/// The control's truncate-to-shortest series: every symbol cut to the
+/// shortest one before concatenating (`gate_tfa_ab`'s pooling — the series
+/// the `sharpe_trunc` pin is stated in).
+fn control_raw_tfa(runs: &[AblRun]) -> Vec<f64> {
+    let n = runs.iter().map(|r| r.raw.len()).min().unwrap_or(0);
+    let mut out = Vec::with_capacity(n * runs.len());
+    for r in runs {
+        out.extend_from_slice(&r.raw[..n]);
+    }
+    out
+}
+
+/// `(bid %, ask %, none %)` of a direction census over its decision calls —
+/// a call wanting both sides counts as bid AND as ask.
+fn dir_shares(dir: [i64; 4]) -> (f64, f64, f64) {
+    let n = dir.iter().sum::<i64>().max(1) as f64;
+    (
+        100.0 * (dir[0] + dir[2]) as f64 / n,
+        100.0 * (dir[1] + dir[2]) as f64 / n,
+        100.0 * dir[3] as f64 / n,
+    )
+}
+
+/// Fold test windows of one symbol on the exchange axis — `(first test row
+/// ts, last test row ts + horizon)`, the `extract_and_fit` construction.
+fn fold_windows_of(labeled: &[LabeledRow], folds: &[WfFold], horizon_ms: i64) -> Vec<(i64, i64)> {
+    folds
+        .iter()
+        .map(|fold| {
+            (
+                labeled[fold.test_idx[0]].ts_ms,
+                labeled[*fold.test_idx.last().expect("non-empty test fold")].ts_ms + horizon_ms,
+            )
+        })
+        .collect()
+}
+
+/// FEATURE ABLATION — see the section doc above. All verdicts PRINTED.
+#[test]
+#[ignore = "FEATURE ABLATION — needs the FROZEN archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
+fn gate_feature_ablation() {
+    let t0 = std::time::Instant::now();
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
+    );
+    let pin = control_pin();
+    let horizon_ms = 250;
+    let wf = WfConfig {
+        train_rows: 60_000,
+        test_rows: 10_000,
+        embargo_ms: 500,
+        label_horizon_ms: horizon_ms,
+    };
+    let sim_cfg = SimConfig::default();
+    let prod = QuoterCfg::prod(2.0);
+    let thr_eff = prod.threshold_raw / prod.alpha.max(0.25);
+    let (n_var, n_kind) = (ABL_VARIANTS.len(), ABL_KINDS.len());
+
+    // `[slot]` — L0: raw slot vs label over the OOS rows, pooled.
+    let mut l0: Vec<OosAcc> = vec![OosAcc::default(); ABL_N];
+    let mut l0_fold_ic: Vec<Vec<Option<f64>>> = vec![Vec::new(); ABL_N];
+    // `[kind][variant]` — L1: OOS predictions of the projection fits.
+    let mut l1: Vec<Vec<OosAcc>> = vec![vec![OosAcc::default(); n_var]; n_kind];
+    let mut l1_fold_ic: Vec<Vec<Vec<Option<f64>>>> = vec![vec![Vec::new(); n_var]; n_kind];
+    // `[kind][variant][symbol]` — L2: the simulator passes.
+    let mut l2: Vec<Vec<Vec<AblRun>>> = (0..n_kind)
+        .map(|_| (0..n_var).map(|_| Vec::new()).collect())
+        .collect();
+
+    for (si, &(sym_dir, tick_raw)) in SYMBOLS.iter().enumerate() {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        let fcfg = sym_fcfg(tick_raw);
+        let extraction = extract_archive(&files, &fcfg).expect("archive extraction");
+        println!(
+            "  extraction: {} events, {} rows, DQ {:?}, t={:?}",
+            extraction.stats.events_read,
+            extraction.rows.len(),
+            (
+                extraction.stats.crc_failures,
+                extraction.stats.event_count_mismatches,
+                extraction.stats.apply_errors
+            ),
+            t0.elapsed()
+        );
+        assert_eq!(extraction.stats.crc_failures, 0);
+        let n_rows = extraction.rows.len();
+        let mid_rows: Vec<(i64, f64)> = extraction.rows.iter().map(|r| (r.ts_ms, r.mid)).collect();
+        assert!(
+            mid_rows.windows(2).all(|w| w[0].0 <= w[1].0),
+            "mid series must be ts-nondecreasing (partition-point contract)"
+        );
+        let labeled = label_rows(&extraction.rows, horizon_ms);
+        assert!(
+            labeled.len() > 10_000,
+            "{sym_dir}: too few labeled rows for the gate"
+        );
+        drop(extraction);
+        let folds = purged_walk_forward(&labeled, wf);
+        assert!(!folds.is_empty(), "{sym_dir}: no OOS folds");
+        let windows = active_windows(&fold_windows_of(&labeled, &folds, horizon_ms), &mid_rows);
+        let offset_ms = cal_offset_ms(&files);
+        println!(
+            "  {} labeled rows, {} folds, {} active windows, t={:?}",
+            labeled.len(),
+            folds.len(),
+            windows.len(),
+            t0.elapsed()
+        );
+
+        // --- L0: every raw slot against the label --------------------------
+        for (j, acc) in l0.iter_mut().enumerate() {
+            for fold in &folds {
+                let mut fa = OosAcc::default();
+                for &i in &fold.test_idx {
+                    fa.push_xy(labeled[i].features[j], labeled[i].label);
+                }
+                l0_fold_ic[j].push(fa.ic());
+                acc.merge(&fa);
+            }
+        }
+
+        for (vi, var) in ABL_VARIANTS.iter().enumerate() {
+            // Per kind: this projection's fold models — the same folds and
+            // fitting parameters as `extract_and_fit`, so the full-8 arm IS
+            // the control path.
+            let mut specs: [FoldSpecs; 2] = [Vec::new(), Vec::new()];
+            for fold in &folds {
+                let (x, p) = design_kept(&labeled, &fold.train_idx, var.keep);
+                let y: Vec<f64> = fold.train_idx.iter().map(|&i| labeled[i].label).collect();
+                let n = fold.train_idx.len();
+                let ridge = RidgeModel::fit_ridge(&x, &y, n, p, 1.0);
+                let huber = RidgeModel::fit_huber(&x, &y, n, p, 1.0, None, 25, 1e-9);
+                if var.keep.is_empty() {
+                    // Intercept-only contracts (see `huber_location_step`).
+                    assert_eq!(
+                        ridge.intercept,
+                        y.iter().sum::<f64>() / n as f64,
+                        "intercept-only Ridge: the intercept must be exactly mean(y)"
+                    );
+                    assert!(
+                        ridge.weights.iter().all(|&w| w == 0.0),
+                        "intercept-only Ridge: zero slope on the all-zero column"
+                    );
+                    assert_eq!(
+                        huber.intercept,
+                        huber_location_step(&y),
+                        "intercept-only Huber: exactly one robust-location step"
+                    );
+                }
+                let (s, e) = (
+                    labeled[fold.test_idx[0]].ts_ms,
+                    labeled[*fold.test_idx.last().expect("non-empty test fold")].ts_ms + horizon_ms,
+                );
+                // --- L1: the OOS predictions of both kinds --------------------
+                for (k, model) in [ridge, huber].into_iter().enumerate() {
+                    let mut fa = OosAcc::default();
+                    for &i in &fold.test_idx {
+                        let row = &labeled[i];
+                        let pred = predict_kept(&model, &row.features, var.keep);
+                        let sig_raw = pred * row.mid * PRICE_SCALE as f64;
+                        // |signal| is accumulated in TICKS of this symbol so
+                        // that it pools across symbols; the census is raw.
+                        fa.push(
+                            pred,
+                            row.label,
+                            sig_raw / tick_raw as f64,
+                            dir_bucket(sig_raw, thr_eff),
+                        );
+                    }
+                    l1_fold_ic[k][vi].push(fa.ic());
+                    l1[k][vi].merge(&fa);
+                    specs[k].push((s, e, model));
+                }
+            }
+
+            // --- L2: the production quoter on each kind's fold models -------
+            for (k, kind) in ABL_KINDS.iter().enumerate() {
+                let shifted: FoldSpecs = specs[k]
+                    .iter()
+                    .map(|(s, e, m)| (s + offset_ms, e + offset_ms, m.clone()))
+                    .collect();
+                let mut strat = SignalQuoter::new(prod.clone(), sym_fcfg(tick_raw), shifted)
+                    .with_feature_keep(var.keep.to_vec());
+                let report =
+                    dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
+                assert_h5_feed_parity(
+                    &strat.tele,
+                    n_rows,
+                    &format!("{sym_dir} {kind} {}", var.name),
+                );
+                let tele = &strat.tele;
+                let dir = [
+                    tele.dir_bid_only.load(std::sync::atomic::Ordering::Relaxed),
+                    tele.dir_ask_only.load(std::sync::atomic::Ordering::Relaxed),
+                    tele.dir_both.load(std::sync::atomic::Ordering::Relaxed),
+                    tele.dir_none.load(std::sync::atomic::Ordering::Relaxed),
+                ];
+                let raw = per_second_pnl(&report, &windows);
+                let (cap, _miss, _pairs) = capture_series(&report, &windows, &mid_rows, offset_ms);
+                assert_eq!(cap.len(), raw.len(), "capture/raw alignment");
+                println!(
+                    "  L2 {kind:<5} {:<18} fills={} rawSR={:.3} capSR={:.3} t={:?}",
+                    var.name,
+                    report.fills.len(),
+                    sharpe(&raw),
+                    sharpe(&cap),
+                    t0.elapsed()
+                );
+                l2[k][vi].push(AblRun {
+                    sym: si,
+                    raw,
+                    cap,
+                    fills: report.fills.len(),
+                    dir,
+                });
+            }
+        }
+    }
+
+    // --- L0 readout --------------------------------------------------------
+    println!(
+        "=== FEATURE ABLATION (FeatureRow v2 · purged WF {}+{} rows · {} ms label · prod α2 quoter · archive {}) ===",
+        wf.train_rows,
+        wf.test_rows,
+        horizon_ms,
+        root.display()
+    );
+    println!("--- L0: univariate OOS IC of each raw slot vs the label (pooled symbols; t over folds × symbols) ---");
+    println!("{:<16} {:>9} {:>7}", "slot", "IC", "t");
+    for (j, name) in dte_alpha::features::FEATURE_NAMES.iter().enumerate() {
+        println!(
+            "{name:<16} {:>9} {:>7}",
+            fmt_opt(l0[j].ic(), 5),
+            fmt_opt(ic_mean_t(&l0_fold_ic[j]).1, 2)
+        );
+    }
+
+    // --- L1 readout --------------------------------------------------------
+    println!("--- L1: offline OOS fits on the KEEP-set projection (pooled symbols) ---");
+    println!("    direction census: position-free at the prod α2 thresholds (thr_eff = {thr_eff} raw; neutral = |signal| ≤ thr_eff); |sig| = mean |signal| in ticks");
+    println!(
+        "{:<18} {:<6} {:>9} {:>7} {:>9} {:>9} {:>10} {:>9} {:>9}",
+        "variant", "kind", "IC", "t", "R2", "|sig|", "bid-only%", "ask-only%", "neutral%"
+    );
+    for (k, kind) in ABL_KINDS.iter().enumerate() {
+        for (vi, var) in ABL_VARIANTS.iter().enumerate() {
+            let a = &l1[k][vi];
+            let n = a.n.max(1) as f64;
+            let pct = |c: u64| 100.0 * c as f64 / n;
+            println!(
+                "{:<18} {kind:<6} {:>9} {:>7} {:>9} {:>9.2} {:>9.1} {:>9.1} {:>9.1}",
+                var.name,
+                fmt_opt(a.ic(), 5),
+                fmt_opt(ic_mean_t(&l1_fold_ic[k][vi]).1, 2),
+                fmt_opt(a.r2(), 5),
+                a.s_abs_sig / n,
+                pct(a.dir[0]),
+                pct(a.dir[1]),
+                pct(a.dir[2])
+            );
+        }
+    }
+
+    // --- L2 readout: per symbol -------------------------------------------
+    println!("--- L2: the prod α2 quoter on the fold models of each arm, per symbol (active OOS windows) ---");
+    println!("    census: the quoter's decision calls WITH position — a call wanting both sides counts as bid and as ask");
+    println!(
+        "{:<18} {:<6} {:>6} {:>9} {:>9} {:>10} {:>7} {:>7} {:>7} {:>7}",
+        "variant", "kind", "sym", "rawSR", "capSR", "capDD$", "fills", "bid%", "ask%", "none%"
+    );
+    for (k, kind) in ABL_KINDS.iter().enumerate() {
+        for (vi, var) in ABL_VARIANTS.iter().enumerate() {
+            for r in &l2[k][vi] {
+                let (bid, ask, none) = dir_shares(r.dir);
+                println!(
+                    "{:<18} {kind:<6} {:>6} {:>9.3} {:>9.3} {:>10.4} {:>7} {:>7.1} {:>7.1} {:>7.1}",
+                    var.name,
+                    SYMBOLS[r.sym].0,
+                    sharpe(&r.raw),
+                    sharpe(&r.cap),
+                    max_drawdown(&r.cap) / RAW_QUOTE_PER_USDT,
+                    r.fills,
+                    bid,
+                    ask,
+                    none
+                );
+            }
+        }
+    }
+
+    // --- L2 readout: pooled + bootstrap ------------------------------------
+    let arms: Vec<Vec<PooledArm>> = (0..n_kind)
+        .map(|k| (0..n_var).map(|vi| PooledArm::concat(&l2[k][vi])).collect())
+        .collect();
+    let bar = abl_bar();
+    println!("--- L2 pooled: CONCAT of the symbol series at full length + paired circular block bootstrap (block {ABL_BLOCK}, {ABL_DRAWS} draws, seed 0xAB1A) ---");
+    println!("    p(vs full-8): two-sided against the full-8 arm of the same kind; p(mean>0) small ⇒ the capture mean is positive; p(mean<0) small ⇒ negative; * = below the Bonferroni bar 0.05/23 = {bar:.5}");
+    println!(
+        "{:<18} {:<6} {:>9} {:>9} {:>10} {:>7} {:>11} {:>9} {:>9}",
+        "variant",
+        "kind",
+        "capSR",
+        "rawSR",
+        "capDD$",
+        "fills",
+        "p(vs full-8)",
+        "p(mean>0)",
+        "p(mean<0)"
+    );
+    let boot = |a: &[f64], b: &[f64]| -> Option<f64> {
+        (!a.is_empty()).then(|| block_bootstrap_pvalue(a, b, ABL_BLOCK, ABL_DRAWS, ABL_SEED))
+    };
+    // Per kind: `(arms with a significantly positive capture mean, significantly negative)`.
+    let mut flagged: Vec<(usize, usize)> = vec![(0, 0); n_kind];
+    // Per kind: `(pooled capture Sharpe, variant)`, for the ranking.
+    let mut ranking: Vec<Vec<(f64, usize)>> = vec![Vec::new(); n_kind];
+    for k in 0..n_kind {
+        let full = &arms[k][ABL_FULL];
+        let zeros = vec![0.0; full.cap.len()];
+        for (vi, var) in ABL_VARIANTS.iter().enumerate() {
+            let arm = &arms[k][vi];
+            assert_eq!(
+                arm.cap.len(),
+                full.cap.len(),
+                "every arm pools the same windows"
+            );
+            let p_vs = if vi == ABL_FULL {
+                "-".to_string()
+            } else {
+                match (boot(&arm.cap, &full.cap), boot(&full.cap, &arm.cap)) {
+                    (Some(a), Some(b)) => p_flag(2.0 * a.min(b).min(0.5)),
+                    _ => "-".to_string(),
+                }
+            };
+            let (p_pos, p_neg) = match (boot(&arm.cap, &zeros), boot(&zeros, &arm.cap)) {
+                (Some(a), Some(b)) => {
+                    flagged[k].0 += usize::from(a < bar);
+                    flagged[k].1 += usize::from(b < bar);
+                    (p_flag(a), p_flag(b))
+                }
+                _ => ("-".to_string(), "-".to_string()),
+            };
+            println!(
+                "{:<18} {:<6} {:>9.3} {:>9.3} {:>10.4} {:>7} {p_vs:>11} {p_pos:>9} {p_neg:>9}",
+                var.name,
+                ABL_KINDS[k],
+                sharpe(&arm.cap),
+                sharpe(&arm.raw),
+                max_drawdown(&arm.cap) / RAW_QUOTE_PER_USDT,
+                arm.fills
+            );
+            ranking[k].push((sharpe(&arm.cap), vi));
+        }
+    }
+    for (k, kind) in ABL_KINDS.iter().enumerate() {
+        ranking[k].sort_by(|a, b| b.0.total_cmp(&a.0));
+        let named = |slice: &[(f64, usize)]| -> Vec<String> {
+            slice
+                .iter()
+                .map(|&(s, vi)| format!("{} {s:+.2}", ABL_VARIANTS[vi].name))
+                .collect()
+        };
+        let worst: Vec<(f64, usize)> = ranking[k][n_var - 3..].iter().rev().copied().collect();
+        println!(
+            "SUMMARY [{kind}]: capture mean > 0 at the Bonferroni bar: {}/{n_var}; < 0: {}/{n_var} | best pooled capture SR: {} | worst: {}",
+            flagged[k].0,
+            flagged[k].1,
+            named(&ranking[k][..3]).join(", "),
+            named(&worst).join(", ")
+        );
+    }
+    println!("reading: an arm has economic content only if its L2 capture beats the intercept-only arm after fees — a higher L1 IC is evidence of neither");
+    println!("total runtime: {:?}", t0.elapsed());
+
+    // Mechanical asserts only (the verdicts are the tables above): every
+    // arm ran every symbol (the H5 guard held inside each pass), and the
+    // CONTROL CHECK — the untouched Ridge arm is the committed control path.
+    for k in 0..n_kind {
+        for vi in 0..n_var {
+            assert_eq!(
+                l2[k][vi].len(),
+                SYMBOLS.len(),
+                "arm {vi} of {} did not run every symbol",
+                ABL_KINDS[k]
+            );
+        }
+    }
+    let full_ridge = &arms[0][ABL_FULL];
+    pin.assert_fills(full_ridge.fills, "gate_feature_ablation full-8 ridge");
+    pin.assert_sharpe(
+        sharpe(&full_ridge.raw),
+        "gate_feature_ablation full-8 ridge (concat pooling)",
+    );
+    pin.assert_sharpe_trunc(
+        sharpe(&control_raw_tfa(&l2[0][ABL_FULL])),
+        "gate_feature_ablation full-8 ridge (truncate-to-shortest pooling)",
+    );
+}
+
+/// `OosAcc` — streaming and merged — must agree with the direct formulas:
+/// IC == `pearson_ic`, R² == `1 − SSE/SST` against the OOS label mean, the
+/// merge == one pass, the direction census and the |signal| sums exact.
+#[test]
+fn oos_acc_matches_pearson_ic_and_direct_r2() {
+    let pairs: Vec<(f64, f64)> = (0..64)
+        .map(|i| {
+            let p = i as f64 * 0.1 - 3.15;
+            let y = 0.3 * p + ((i * 7) % 11) as f64 * 0.05 - 0.25;
+            (p, y)
+        })
+        .collect();
+    let (mut one, mut a, mut b) = (OosAcc::default(), OosAcc::default(), OosAcc::default());
+    let (mut preds, mut ys, mut sum_abs_sig) = (Vec::new(), Vec::new(), 0.0);
+    let mut census = [0u64; 4];
+    for (i, &(p, y)) in pairs.iter().enumerate() {
+        let sig_raw = p * 7.0;
+        let bucket = dir_bucket(sig_raw, 2.0);
+        census[bucket] += 1;
+        sum_abs_sig += sig_raw.abs();
+        one.push(p, y, sig_raw, bucket);
+        if i % 2 == 0 {
+            a.push(p, y, sig_raw, bucket);
+        } else {
+            b.push(p, y, sig_raw, bucket);
+        }
+        preds.push(p);
+        ys.push(y);
+    }
+    a.merge(&b);
+    let ic = pearson_ic(&preds, &ys).expect("non-constant sample");
+    let my = ys.iter().sum::<f64>() / ys.len() as f64;
+    let sst: f64 = ys.iter().map(|y| (y - my).powi(2)).sum();
+    let sse: f64 = preds.iter().zip(&ys).map(|(p, y)| (y - p).powi(2)).sum();
+    for acc in [&one, &a] {
+        assert_eq!(acc.n, 64);
+        assert!((acc.ic().expect("IC") - ic).abs() < 1e-12);
+        assert!((acc.r2().expect("R2") - (1.0 - sse / sst)).abs() < 1e-12);
+        assert!((acc.s_abs_sig - sum_abs_sig).abs() < 1e-9);
+        assert_eq!(acc.dir, census);
+    }
+
+    // A constant prediction (the intercept-only case) has no IC but an R².
+    let mut c = OosAcc::default();
+    c.push_xy(0.5, 1.0);
+    c.push_xy(0.5, -1.0);
+    assert!(c.ic().is_none());
+    assert!(c.r2().is_some());
+    assert_eq!(c.ic(), OosAcc::default().ic(), "fewer than 2 rows");
+
+    // Fold statistics: mean 0.3, sd 0.1414…, se 0.1 → t = 3.
+    let (m, t) = ic_mean_t(&[Some(0.2), Some(0.4), None]);
+    assert!((m.expect("mean") - 0.3).abs() < 1e-12);
+    assert!((t.expect("t") - 3.0).abs() < 1e-9);
+    assert_eq!(ic_mean_t(&[Some(0.5)]), (Some(0.5), None));
+    assert_eq!(ic_mean_t(&[None, None]), (None, None));
+
+    // Direction buckets at the threshold, and the text helpers.
+    assert_eq!((dir_bucket(51.0, 50.0), dir_bucket(-51.0, 50.0)), (0, 1));
+    assert_eq!((dir_bucket(50.0, 50.0), dir_bucket(0.0, 50.0)), (2, 2));
+    assert_eq!(fmt_opt(None, 3), "-");
+    assert_eq!(fmt_opt(Some(0.123456), 3), "0.123");
+    assert_eq!(fmt_opt_e(Some(0.000_012_34), 2), "1.23e-5");
+    assert_eq!(fmt_opt_e(None, 2), "-");
+    assert!((abl_bar() - 0.05 / 23.0).abs() < 1e-15);
+    assert_eq!(p_flag(0.001), "0.0010*");
+    assert_eq!(p_flag(0.01), "0.0100");
+}
+
+/// The ablation projection and the intercept-only fits against their
+/// contracts: `predict_kept` is `predict` on the untouched vector (identity)
+/// and on the projected design (projection); the EMPTY keep set is one
+/// all-zero column; Ridge on it is exactly `mean(y)` with a zero slope;
+/// Huber on it is exactly ONE robust-location step ([`huber_location_step`])
+/// — and on a sample with an outlier that is NOT `mean(y)`.
+#[test]
+fn ablation_projection_and_intercept_only_fits_match_their_contract() {
+    let rows: Vec<LabeledRow> = (0..40)
+        .map(|i| LabeledRow {
+            ts_ms: i,
+            mid: 100.0,
+            features: [
+                i as f64,
+                (i % 7) as f64,
+                0.5,
+                -1.0,
+                2.0 * i as f64,
+                3.0,
+                4.0,
+                5.0,
+            ],
+            label: 0.001 * i as f64,
+        })
+        .collect();
+    let all: Vec<usize> = (0..rows.len()).collect();
+    // One outlier at the end: it drags mean(y), barely the robust location.
+    let mut y: Vec<f64> = rows.iter().map(|r| r.label).collect();
+    y[39] = 2.0;
+    let mean_y = y.iter().sum::<f64>() / y.len() as f64;
+
+    // Projection: design_kept keeps the named slots in the given order.
+    let (x24, p24) = design_kept(&rows, &all, &[1, 4]);
+    assert_eq!((p24, x24.len()), (2, 80));
+    assert_eq!(&x24[..6], &[0.0, 0.0, 1.0, 2.0, 2.0, 4.0]);
+    let m24 = RidgeModel::fit_ridge(&x24, &y, 40, p24, 1.0);
+    for r in &rows {
+        assert_eq!(
+            predict_kept(&m24, &r.features, &[1, 4]),
+            m24.predict(&[r.features[1], r.features[4]])
+        );
+    }
+    // Identity: predict_kept IS predict on the untouched vector.
+    let identity: Vec<usize> = (0..ABL_N).collect();
+    let (x8, p8) = design_kept(&rows, &all, &identity);
+    assert_eq!(p8, ABL_N);
+    assert_eq!(&x8[..ABL_N], &rows[0].features);
+    let m8 = RidgeModel::fit_ridge(&x8, &y, 40, p8, 1.0);
+    for r in &rows {
+        assert_eq!(
+            predict_kept(&m8, &r.features, &identity),
+            m8.predict(&r.features)
+        );
+    }
+
+    // EMPTY keep: one all-zero column.
+    let (xz, pz) = design_kept(&rows, &all, &[]);
+    assert_eq!((pz, xz.len()), (1, 40));
+    assert!(xz.iter().all(|&v| v == 0.0));
+    let ridge0 = RidgeModel::fit_ridge(&xz, &y, 40, 1, 1.0);
+    assert_eq!(ridge0.weights, vec![0.0]);
+    assert_eq!(ridge0.intercept.to_bits(), mean_y.to_bits());
+    let huber0 = RidgeModel::fit_huber(&xz, &y, 40, 1, 1.0, None, 25, 1e-9);
+    let step = huber_location_step(&y);
+    assert_eq!(huber0.intercept.to_bits(), step.to_bits());
+    assert_ne!(huber0.intercept.to_bits(), mean_y.to_bits());
+    assert!(
+        huber0.intercept < mean_y - 0.03,
+        "the robust location must resist the outlier (step {step}, mean {mean_y})"
+    );
+    // The quoter's projection of the empty set is the constant prediction.
+    assert_eq!(
+        predict_kept(&huber0, &rows[3].features, &[]).to_bits(),
+        step.to_bits()
+    );
+    // Median convention: odd / even counts.
+    assert_eq!(abl_median(&[3.0, 1.0, 2.0]), 2.0);
+    assert_eq!(abl_median(&[4.0, 1.0, 3.0, 2.0]), 2.5);
+}
+
+#[test]
+fn pooled_arm_concat_and_truncation_follow_the_two_pooling_conventions() {
+    let run = |sym: usize, raw: &[f64], cap: &[f64]| AblRun {
+        sym,
+        raw: raw.to_vec(),
+        cap: cap.to_vec(),
+        fills: sym + 1,
+        dir: [sym as i64, 0, 1, 2],
+    };
+    let runs = [
+        run(0, &[1.0, 2.0, 3.0], &[10.0, 20.0, 30.0]),
+        run(1, &[4.0, 5.0], &[40.0, 50.0]),
+    ];
+    let arm = PooledArm::concat(&runs);
+    assert_eq!(arm.raw, vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(arm.cap, vec![10.0, 20.0, 30.0, 40.0, 50.0]);
+    assert_eq!((arm.fills, arm.dir), (3, [1, 0, 2, 4]));
+    // Truncate-to-shortest: both symbols cut to the shortest (2) first.
+    assert_eq!(control_raw_tfa(&runs), vec![1.0, 2.0, 4.0, 5.0]);
+    let (bid, ask, none) = dir_shares([3, 2, 1, 4]);
+    assert!(
+        (bid - 40.0).abs() < 1e-12 && (ask - 30.0).abs() < 1e-12 && (none - 40.0).abs() < 1e-12
+    );
+}
+
+// --- QUEUE MARK-OUT (2026-12-12): what does a fill cost, by queue position? --
+//
+// After H5 every economic gate is negative after fees. The queue mark-out
+// splits every own fill of the production α2 pass into what it earned and
+// what it paid, in TICKS of its symbol — the passive trader's account:
+//
+//   edge@Δ  = half_spread(placement) + mark-out@Δ − fee,
+//   mark-out@Δ = sign · (mid(t_fill + Δ) − fill_price) / tick,
+//
+// a positive mark-out = the mid moved in our favour. A fill is a payment of
+// the half spread against an adverse move plus the fee; `edge < 0` means
+// the passive side paid for the privilege of being filled.
+//
+// * **Horizons** Δ ∈ {100 ms, 1 s, 10 s, 60 s}. The mid is the first
+//   feature row at/after `t_fill + Δ` on the exchange axis (the
+//   `capture_series` boundary convention); a partner later than
+//   `Δ + QM_GAP_MS` means "no data" (the fill sits at an archive tail or a
+//   recorder outage) and the fill drops out of THAT horizon only.
+// * **Selections**: per symbol; by RANK of the placement-time queue ahead
+//   (quartiles of the pooled `q_ahead_proxy_raw` — the
+//   `sim.rs::materialize_place` rule at the decision instant); by
+//   `q_fill = q_ahead_at_fill / qty` (was the level in front of us already
+//   empty when we filled?).
+// * **Statistics**: qty-weighted means; `±` is the qty-weighted standard
+//   error over fills (the classic `sd/√n` under equal weights).
+//
+// Verdict (PRINTED): front bucket (Q1) vs back bucket (Q4) at Δ = 1 s — is
+// the back of the queue measurably more toxic (2σ bar)? Mechanical asserts:
+// the H5 feed-parity guard on the pass and the control fill pin.
+//
+// ```sh
+// DTE_ARCHIVE_DIR="C:/Users/Pashtet/Desktop/dte-htf/data/frozen_v07" \
+//   DTE_CONTROL_JSON='{"fills":3732,"sharpe":-33.338,"sharpe_trunc":-35.046}' \
+//   cargo test --release -j 2 -p dte-alpha --test gate_ridge_oos -- --ignored --nocapture gate_queue_markout
+// ```
+
+/// Mark-out horizons (ms).
+const QM_HORIZONS_MS: [i64; 4] = [100, 1_000, 10_000, 60_000];
+/// Index of the headline horizon (1 s) in [`QM_HORIZONS_MS`].
+const QM_H1: usize = 1;
+/// Queue-ahead buckets: quartiles of the pooled placement-time queue.
+const QM_BUCKETS: usize = 4;
+/// A mark-out partner later than `t_fill + Δ + this` (ms) is "no data".
+const QM_GAP_MS: i64 = 60_000;
+
+/// One own fill of the production α2 pass, with its placement geometry.
+#[derive(Clone, Copy)]
+struct QFill {
+    /// Symbol index ([`SYMBOLS`] order).
+    sym: usize,
+    /// Fill time on the exchange axis (ms) — the `mid_rows` axis.
+    ts_ms: i64,
+    /// `+1` bought (bid fill) / `−1` sold: the mark-out sign.
+    sign: f64,
+    /// Fill price (USDT).
+    price_usdt: f64,
+    /// Filled quantity (raw) — the statistic weight.
+    qty_raw: i64,
+    /// Maker fee in ticks: `fee_raw_quote / qty_raw / tick`.
+    fee_ticks: f64,
+    /// Half spread at placement, ticks.
+    half_spread_ticks: f64,
+    /// Queue ahead of us at our price at the DECISION instant (raw) — the
+    /// rank-bucket key (`PlaceLog::q_ahead_proxy_raw`).
+    q_ahead_place: i64,
+    /// Queue ahead when the fill happened, in order sizes:
+    /// `q_ahead_at_fill / qty_raw` (0 = the level in front was already empty).
+    q_fill: f64,
+}
+
+impl QFill {
+    /// Signed mark-out `h_ms` after the fill, in ticks: the first mid row
+    /// at/after `t_fill + Δ`; `None` without a data partner (none behind,
+    /// or only one later than `Δ + QM_GAP_MS`). `mid_rows` and the fill
+    /// price are USDT, `tick_raw` is the tick in raw price units.
+    fn markout(&self, mid_rows: &[(i64, f64)], tick_raw: i64, h_ms: i64) -> Option<f64> {
+        let due = self.ts_ms + h_ms;
+        let i = mid_rows.partition_point(|r| r.0 < due);
+        let &(ts, mid) = mid_rows.get(i)?;
+        let tick_usdt = tick_raw as f64 / PRICE_SCALE as f64;
+        (ts <= due + QM_GAP_MS).then(|| self.sign * (mid - self.price_usdt) / tick_usdt)
+    }
+
+    /// `edge@Δ = half_spread + mark-out − fee` (ticks) for a known mark-out.
+    fn edge(&self, markout_ticks: f64) -> f64 {
+        self.half_spread_ticks + markout_ticks - self.fee_ticks
+    }
+}
+
+/// Qty-weighted mean; `None` when the total weight is 0.
+fn qm_wmean(vals: &[f64], w: &[f64]) -> Option<f64> {
+    assert_eq!(vals.len(), w.len(), "qm_wmean: length mismatch");
+    let (mut sw, mut sx) = (0.0, 0.0);
+    for (&v, &wi) in vals.iter().zip(w) {
+        sw += wi;
+        sx += wi * v;
+    }
+    (sw > 0.0).then(|| sx / sw)
+}
+
+/// `(qty-weighted mean, standard error over the observations)` with
+/// `se² = Σw·(x−μ)² / (Σw · (n−1))` — exactly `sd/√n` under equal weights.
+/// `None` for fewer than two values.
+fn qm_mean_se(vals: &[f64], w: &[f64]) -> Option<(f64, f64)> {
+    assert_eq!(vals.len(), w.len(), "qm_mean_se: length mismatch");
+    let mu = qm_wmean(vals, w)?;
+    if vals.len() < 2 {
+        return None;
+    }
+    let (mut sw, mut ss) = (0.0, 0.0);
+    for (&v, &wi) in vals.iter().zip(w) {
+        let d = v - mu;
+        sw += wi;
+        ss += wi * d * d;
+    }
+    Some((mu, (ss / (sw * (vals.len() - 1) as f64)).sqrt()))
+}
+
+/// `mean ± se` text (`-` when undefined).
+fn qm_pm(vals: &[f64], w: &[f64]) -> String {
+    qm_mean_se(vals, w).map_or("-".to_string(), |(m, se)| format!("{m:+.2} ± {se:.2}"))
+}
+
+/// Bucket of a placement-time queue `q` (0 = front): the number of quartile
+/// edges it is strictly above (`q ≤ p25` → Q1 … `q > p75` → Q4).
+fn qm_bucket(q: i64, edges: &[i64; 3]) -> usize {
+    edges.iter().filter(|&&e| q > e).count()
+}
+
+/// Column captions of the mark-out readout ([`qm_print_row`]).
+fn qm_header() {
+    println!(
+        "{:<30} {:>6} {:>14} {:>16} {:>9} {:>16}",
+        "selection", "n", "half", "mark", "fee", "edge"
+    );
+}
+
+/// One table line of the mark-out readout.
+fn qm_print_row(label: &str, n: usize, half: &str, mark: &str, fee: &str, edge: &str) {
+    println!("{label:<30} {n:>6} {half:>14} {mark:>16} {fee:>9} {edge:>16}");
+}
+
+/// QUEUE MARK-OUT — see the section doc above. The verdict is PRINTED.
+#[test]
+#[ignore = "QUEUE MARK-OUT — needs the FROZEN archive: DTE_ARCHIVE_DIR=<frozen_v07 abs path>"]
+fn gate_queue_markout() {
+    let t0 = std::time::Instant::now();
+    let root = std::path::PathBuf::from(
+        std::env::var("DTE_ARCHIVE_DIR").unwrap_or_else(|_| "data/frozen_v07".into()),
+    );
+    let pin = control_pin();
+    let horizon_ms = 250;
+    let wf = WfConfig {
+        train_rows: 60_000,
+        test_rows: 10_000,
+        embargo_ms: 500,
+        label_horizon_ms: horizon_ms,
+    };
+    let sim_cfg = SimConfig::default();
+
+    let mut fills: Vec<QFill> = Vec::new();
+    let mut mids: Vec<Vec<(i64, f64)>> = Vec::new();
+    // H6 diagnostic: per-second samples of the passes inside the fold
+    // windows before / after the no-data gaps are cut out.
+    let (mut samples_unsplit, mut samples_active) = (0usize, 0usize);
+
+    for (si, &(sym_dir, tick_raw)) in SYMBOLS.iter().enumerate() {
+        println!("=== {sym_dir} ===");
+        let files = sym_files(&root, sym_dir);
+        let (fold_specs, _huber_specs, _n_labeled, n_rows, _events, mid_rows) =
+            extract_and_fit(&files, tick_raw, horizon_ms, wf, t0);
+        let fold_windows: Vec<(i64, i64)> = fold_specs.iter().map(|(s, e, _)| (*s, *e)).collect();
+        let windows = active_windows(&fold_windows, &mid_rows);
+        let offset_ms = cal_offset_ms(&files);
+        let mut strat = SignalQuoter::new(
+            QuoterCfg::prod(2.0),
+            sym_fcfg(tick_raw),
+            fold_specs
+                .iter()
+                .map(|(s, e, m)| (s + offset_ms, e + offset_ms, m.clone()))
+                .collect(),
+        );
+        let report = dte_backtester::run_archive(&files, &mut strat, &sim_cfg).expect("sim runs");
+        assert_h5_feed_parity(&strat.tele, n_rows, &format!("{sym_dir} markout pass"));
+        let places: HashMap<u64, PlaceLog> = strat
+            .tele
+            .places_log
+            .lock()
+            .expect("places log readable")
+            .iter()
+            .map(|p| (p.order_id, p.clone()))
+            .collect();
+        drop(strat);
+        samples_unsplit += per_second_pnl(&report, &fold_windows).len();
+        samples_active += per_second_pnl(&report, &windows).len();
+
+        let tick = tick_raw as f64;
+        for f in &report.fills {
+            // Every fill joins a logged placement (the audit gate asserts
+            // the same identity); the placement carries the spread and the
+            // decision-time queue the fill is classified by.
+            let place = places.get(&f.order_id).unwrap_or_else(|| {
+                panic!(
+                    "{sym_dir}: fill of order {} has no logged placement",
+                    f.order_id
+                )
+            });
+            let qty = f.qty_raw as f64;
+            fills.push(QFill {
+                sym: si,
+                ts_ms: f.ts_ns / 1_000_000 - offset_ms,
+                sign: if f.side == Side::Bid { 1.0 } else { -1.0 },
+                price_usdt: f.price_raw as f64 / PRICE_SCALE as f64,
+                qty_raw: f.qty_raw,
+                fee_ticks: f.fee_raw_quote as f64 / qty / tick,
+                half_spread_ticks: place.spread_ticks / 2.0,
+                q_ahead_place: place.q_ahead_proxy_raw,
+                q_fill: f.q_ahead_at_fill as f64 / qty,
+            });
+        }
+        println!(
+            "  {} fill records joined to placements, {} active windows, t={:?}",
+            report.fills.len(),
+            windows.len(),
+            t0.elapsed()
+        );
+        mids.push(mid_rows);
+    }
+
+    // Mark-out per fill per horizon (`None` = no data partner).
+    assert!(!fills.is_empty(), "the prod quoter never filled");
+    let marks: Vec<[Option<f64>; 4]> = fills
+        .iter()
+        .map(|f| QM_HORIZONS_MS.map(|h| f.markout(&mids[f.sym], SYMBOLS[f.sym].1, h)))
+        .collect();
+    let weights: Vec<f64> = fills.iter().map(|f| f.qty_raw as f64).collect();
+    // One table line for a selection of fill indices at horizon `hi`: the
+    // fills without a data partner at that horizon drop out.
+    let row = |label: &str, sel: &[usize], hi: usize| {
+        let kept: Vec<usize> = sel
+            .iter()
+            .copied()
+            .filter(|&i| marks[i][hi].is_some())
+            .collect();
+        let w: Vec<f64> = kept.iter().map(|&i| weights[i]).collect();
+        let col = |get: &dyn Fn(usize) -> f64| -> String {
+            let xs: Vec<f64> = kept.iter().map(|&i| get(i)).collect();
+            qm_pm(&xs, &w)
+        };
+        qm_print_row(
+            label,
+            kept.len(),
+            &col(&|i| fills[i].half_spread_ticks),
+            &col(&|i| marks[i][hi].unwrap()),
+            &col(&|i| fills[i].fee_ticks),
+            &col(&|i| fills[i].edge(marks[i][hi].unwrap())),
+        );
+    };
+    let all: Vec<usize> = (0..fills.len()).collect();
+
+    println!(
+        "=== QUEUE MARK-OUT (prod α2 ridge folds · {} own fills · archive {}; ticks, qty-weighted, mean ± se over fills) ===",
+        fills.len(),
+        root.display()
+    );
+    println!("edge@Δ = half_spread(placement) + mark-out@Δ − fee; mark-out = sign·(mid(t+Δ) − fill)/tick, positive = the mid moved in our favour");
+    println!("a fill without a mid row within Δ + {QM_GAP_MS} ms drops out of that horizon only");
+    for (hi, &h) in QM_HORIZONS_MS.iter().enumerate() {
+        println!("--- Δ = {h} ms ---");
+        qm_header();
+        for (si, &(sym_dir, _)) in SYMBOLS.iter().enumerate() {
+            let sel: Vec<usize> = all
+                .iter()
+                .copied()
+                .filter(|&i| fills[i].sym == si)
+                .collect();
+            row(sym_dir, &sel, hi);
+        }
+        row("ALL", &all, hi);
+    }
+
+    // --- by rank of the placement-time queue --------------------------------
+    println!("--- by placement-time queue ahead (quartiles of the pooled q_ahead_proxy_raw) ---");
+    let mut q_sorted: Vec<i64> = fills.iter().map(|f| f.q_ahead_place).collect();
+    q_sorted.sort_unstable();
+    let edges = [
+        audit_pct(&q_sorted, 0.25),
+        audit_pct(&q_sorted, 0.50),
+        audit_pct(&q_sorted, 0.75),
+    ];
+    println!(
+        "placement-time queue ahead (raw): p10 {} p25 {} p50 {} p75 {} p90 {}",
+        audit_pct(&q_sorted, 0.10),
+        edges[0],
+        edges[1],
+        edges[2],
+        audit_pct(&q_sorted, 0.90)
+    );
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); QM_BUCKETS];
+    for (i, f) in fills.iter().enumerate() {
+        buckets[qm_bucket(f.q_ahead_place, &edges)].push(i);
+    }
+    assert_eq!(QM_BUCKETS, 4, "the bucket labels below assume four buckets");
+    let bucket_names = [
+        format!("Q1 front (q ≤ {})", edges[0]),
+        format!("Q2 ({} < q ≤ {})", edges[0], edges[1]),
+        format!("Q3 ({} < q ≤ {})", edges[1], edges[2]),
+        format!("Q4 back (q > {})", edges[2]),
+    ];
+    for (hi, &h) in QM_HORIZONS_MS.iter().enumerate() {
+        println!("--- Δ = {h} ms ---");
+        qm_header();
+        for (b, name) in bucket_names.iter().enumerate() {
+            row(name, &buckets[b], hi);
+        }
+    }
+
+    // --- by the queue at the fill instant -----------------------------------
+    println!("--- by q_fill = q_ahead_at_fill / qty (was the level in front already empty?) ---");
+    let q_fill_zero: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&i| fills[i].q_fill == 0.0)
+        .collect();
+    let q_fill_pos: Vec<usize> = all
+        .iter()
+        .copied()
+        .filter(|&i| fills[i].q_fill > 0.0)
+        .collect();
+    println!(
+        "q_fill == 0: {} fills; q_fill > 0: {} fills (pooled p50 {} / p90 {} order sizes ahead at the fill)",
+        q_fill_zero.len(),
+        q_fill_pos.len(),
+        {
+            let mut v: Vec<f64> = fills.iter().map(|f| f.q_fill).collect();
+            v.sort_by(f64::total_cmp);
+            v[(v.len() * 50).div_ceil(100).clamp(1, v.len()) - 1]
+        },
+        {
+            let mut v: Vec<f64> = fills.iter().map(|f| f.q_fill).collect();
+            v.sort_by(f64::total_cmp);
+            v[(v.len() * 90).div_ceil(100).clamp(1, v.len()) - 1]
+        }
+    );
+    for (hi, &h) in QM_HORIZONS_MS.iter().enumerate() {
+        println!("--- Δ = {h} ms ---");
+        qm_header();
+        row("q_fill == 0", &q_fill_zero, hi);
+        row("q_fill > 0", &q_fill_pos, hi);
+    }
+
+    // --- verdict: front vs back at the headline horizon ---------------------
+    let hi = QM_H1;
+    let mean_se = |sel: &[usize]| -> Option<(f64, f64)> {
+        let kept: Vec<usize> = sel
+            .iter()
+            .copied()
+            .filter(|&i| marks[i][hi].is_some())
+            .collect();
+        let w: Vec<f64> = kept.iter().map(|&i| weights[i]).collect();
+        let xs: Vec<f64> = kept
+            .iter()
+            .map(|&i| fills[i].edge(marks[i][hi].unwrap()))
+            .collect();
+        qm_mean_se(&xs, &w)
+    };
+    match (mean_se(&buckets[0]), mean_se(&buckets[3])) {
+        (Some((m1, s1)), Some((m4, s4))) => {
+            let (diff, se) = (m1 - m4, (s1 * s1 + s4 * s4).sqrt());
+            let z = if se > 0.0 { diff / se } else { 0.0 };
+            println!(
+                "QUEUE MARK-OUT VERDICT (Δ = {} ms): front Q1 {m1:+.2} vs back Q4 {m4:+.2} ticks → difference {diff:+.2} ± {se:.2} ({z:+.1}σ) — {}",
+                QM_HORIZONS_MS[hi],
+                if z.abs() < 2.0 {
+                    "front and back are indistinguishable at the 2σ bar"
+                } else if diff > 0.0 {
+                    "the back of the queue is measurably MORE toxic: the queue position a fill comes from carries information"
+                } else {
+                    "the back of the queue is measurably LESS toxic: sign reversed — check the bucketing before reading anything into it"
+                }
+            );
+        }
+        _ => println!(
+            "QUEUE MARK-OUT VERDICT (Δ = {} ms): UNAVAILABLE — a rank bucket has fewer than two fills with a data partner",
+            QM_HORIZONS_MS[hi]
+        ),
+    }
+    println!(
+        "H6 diagnostic: per-second samples inside the fold windows — unsplit {samples_unsplit} vs active (no-data gaps cut out) {samples_active} ({:.1}% of the unsplit samples were no-data zeros)",
+        100.0 * (1.0 - samples_active as f64 / samples_unsplit.max(1) as f64)
+    );
+    println!("total runtime: {:?}", t0.elapsed());
+
+    // Mechanical assert only (the verdict is printed above): the CONTROL
+    // CHECK — the pass is the committed control path.
+    pin.assert_fills(fills.len(), "gate_queue_markout");
+}
+
+/// `Some(x)` within `1e-9` of `want`.
+fn qm_approx(got: Option<f64>, want: f64) -> bool {
+    got.is_some_and(|x| (x - want).abs() < 1e-9)
+}
+
+/// Queue mark-out arithmetic on a hand-counted case: the mark-out partner
+/// rule (first mid at/after `t + Δ`, nothing behind a stall), the edge
+/// identity with the fee in ticks, the qty-weighted mean and its standard
+/// error, and the rank buckets.
+#[test]
+fn queue_markout_arithmetic_matches_a_hand_counted_case() {
+    // Maker fee 0.02 % of notional at 100 USDT with a 0.01 tick = 2 ticks.
+    let f = QFill {
+        sym: 0,
+        ts_ms: 10_000,
+        sign: 1.0,
+        price_usdt: 100.0,
+        qty_raw: 5_000,
+        fee_ticks: 2.0e-4 * 100.0 / 0.01,
+        half_spread_ticks: 0.5,
+        q_ahead_place: 7_000,
+        q_fill: 0.0,
+    };
+    let mids: Vec<(i64, f64)> = vec![
+        (0, 99.0),
+        (9_500, 100.0),
+        (10_050, 100.02),
+        (10_980, 100.01),
+        (11_200, 99.96),
+        (900_000, 98.0),
+    ];
+    assert!(qm_approx(Some(f.fee_ticks), 2.0));
+    // Δ = 100 ms: the first row at/after 10 100 ms is the 10 980 one.
+    assert!(qm_approx(f.markout(&mids, 100, 100), 1.0));
+    // Δ = 1 s: the 11 200 row (a stall shorter than the gap is fine).
+    assert!(qm_approx(f.markout(&mids, 100, 1_000), -4.0));
+    // Δ = 10 s: the only partner is 880 s late → no data.
+    assert_eq!(f.markout(&mids, 100, 10_000), None);
+    // No partner at all; an ask fill flips the sign (the mid fell below
+    // our sell price: +1 tick for the short).
+    assert_eq!(f.markout(&mids[..2], 100, 1_000), None);
+    let ask = QFill {
+        sign: -1.0,
+        price_usdt: 100.02,
+        ..f
+    };
+    assert!(qm_approx(ask.markout(&mids, 100, 100), 1.0));
+    assert_eq!(f.edge(1.0), 0.5 + 1.0 - 2.0);
+    assert_eq!(ask.edge(0.25), 0.5 + 0.25 - 2.0);
+
+    // Equal weights are the classic mean ± sd/√n; a dropped weight counts.
+    assert_eq!(qm_wmean(&[], &[]), None);
+    assert_eq!(qm_wmean(&[1.0, 2.0], &[0.0, 0.0]), None);
+    let (m, se) = qm_mean_se(&[1.0, 2.0, 3.0, 10.0], &[1.0; 4]).expect("n = 4");
+    assert!((m - 4.0).abs() < 1e-12 && (se - (50.0_f64 / 12.0).sqrt()).abs() < 1e-12);
+    // mean 2, sd 1 over 3 values → se 1/√3 = 0.577.
+    assert_eq!(qm_pm(&[1.0, 2.0, 3.0], &[1.0, 1.0, 1.0]), "+2.00 ± 0.58");
+    assert_eq!(qm_pm(&[7.0, 9.0], &[1.0, 0.0]), "+7.00 ± 0.00");
+    assert_eq!(qm_mean_se(&[1.0], &[1.0]), None);
+    assert_eq!(qm_pm(&[], &[]), "-");
+
+    // Rank buckets: q ≤ p25 → Q1 … q > p75 → Q4.
+    let sorted = [0, 0, 1, 2, 5, 9];
+    let edges = [
+        audit_pct(&sorted, 0.25),
+        audit_pct(&sorted, 0.50),
+        audit_pct(&sorted, 0.75),
+    ];
+    assert_eq!(edges, [0, 1, 5]);
+    assert_eq!([0, 1, 3, 9].map(|q| qm_bucket(q, &edges)), [0, 1, 2, 3]);
+    // Degenerate edges (one dominant value): the value lands in Q1 only.
+    let flat = [0, 0, 0, 0, 3];
+    assert_eq!(
+        [
+            audit_pct(&flat, 0.25),
+            audit_pct(&flat, 0.50),
+            audit_pct(&flat, 0.75)
+        ],
+        [0, 0, 0]
+    );
+    assert_eq!((qm_bucket(0, &[0, 0, 0]), qm_bucket(3, &[0, 0, 0])), (0, 3));
+}
+
+/// H5 REGRESSION TEST (2026-12-12): the quoter's extractor feed keeps EVERY
+/// book update of a batch and matches a hand-fed extractor — the production
+/// converter is the only sim→wire path. The harness's former private copy
+/// truncated a batch to the 16-update inline window: with the best quotes
+/// at the END of the batch (as here) the quoter saw a one-sided book and
+/// produced no row at all; with any ordering its book lost the tail levels
+/// ([`dte_core::book::OrderBook::state_hash`] differs). Pins, on an
+/// 80-update batch: the feed travels as a whole `BookLarge`, the quoter's
+/// feature row and its extractor's book state equal the hand-fed reference
+/// bit for bit, the row counter agrees; a 16-update batch travels as the
+/// inline `Book`; and — the adversarial flip side of the counter — a
+/// crossed book IS counted in `rows_crossed`.
+#[test]
+fn quoter_feed_keeps_every_book_update_and_matches_a_hand_fed_extractor() {
+    use dte_core::events::{BookUpdate, UpdateKind};
+    use dte_core::fixed::{Price, Qty};
+
+    fn upd(side: Side, price_raw: i64, qty_raw: i64) -> BookUpdate {
+        BookUpdate {
+            side,
+            price: Price::from_raw(price_raw).expect("valid price"),
+            kind: UpdateKind::Set(Qty::from_raw(qty_raw).expect("valid qty")),
+        }
+    }
+    fn book_ev(ts_ms: i64, updates: Vec<BookUpdate>) -> SimEvent {
+        SimEvent::Book {
+            ts_local_ns: ts_ms * 1_000_000,
+            seq: 1,
+            snapshot: SnapshotKind::Replace,
+            updates,
+        }
+    }
+    // One `on_event` call on the book the simulator would hold after the
+    // event (no folds ⇒ no quoting: only the feed is under test).
+    fn drive(quoter: &mut SignalQuoter, ev: &SimEvent) -> Vec<Action> {
+        let mut book = dte_core::OrderBook::new();
+        if let SimEvent::Book {
+            snapshot, updates, ..
+        } = ev
+        {
+            dte_strategy::apply_book_to(&mut book, *snapshot, updates);
+        }
+        let ctx = dte_backtester::EventCtx {
+            event: ev,
+            book: &book,
+            position_raw: 0,
+            open_orders: &[],
+            sim_time_ns: ev.ts_local_ns(),
+            next_order_id: 1,
+        };
+        quoter.on_event(&ctx)
+    }
+
+    // 40 asks, then 40 bids, best quotes LAST of each side.
+    let mut updates = Vec::new();
+    for k in (0..40).rev() {
+        updates.push(upd(Side::Ask, 1_000_200 + 100 * k, 50_000 + k));
+    }
+    for k in (0..40).rev() {
+        updates.push(upd(Side::Bid, 1_000_000 - 100 * k, 40_000 + k));
+    }
+    assert_eq!(updates.len(), 80);
+    let big = book_ev(1_000, updates);
+    let mut hand = FeatureExtractor::new();
+    let fcfg = sym_fcfg(100);
+    let mut quoter = SignalQuoter::new(QuoterCfg::prod(2.0), sym_fcfg(100), vec![]);
+
+    // The feed: a whole BookLarge (the truncated private copy built an
+    // inline Book with 16 of the 80 updates).
+    let wire = dte_strategy::wire_from_sim(&big);
+    assert!(
+        matches!(&wire, WireEvent::BookLarge(b) if b.updates.len() == 80),
+        "an 80-update batch must travel whole, got {wire:?}"
+    );
+    let reference = hand.on_event(&wire, &fcfg);
+    assert_eq!(reference.len(), 1, "one row on a two-sided book");
+    assert_eq!((reference[0].mid, reference[0].spread_ticks), (100.01, 2.0));
+    assert!(
+        drive(&mut quoter, &big).is_empty(),
+        "no fold: nothing to quote"
+    );
+    let row = quoter
+        .last_row
+        .expect("H5 regression: the quoter must hold the batch's feature row (the truncated feed left it one-sided)");
+    assert_eq!(
+        row, reference[0],
+        "H5 regression: the quoter's row must equal the hand-fed extractor's"
+    );
+    assert_eq!(
+        quoter.extractor.book().state_hash(),
+        hand.book().state_hash(),
+        "H5 regression: the quoter's book lost levels"
+    );
+    let rl = std::sync::atomic::Ordering::Relaxed;
+    assert_eq!(quoter.tele.rows.load(rl), 1);
+    assert_eq!(quoter.tele.rows_crossed.load(rl), 0);
+
+    // Exactly the inline window travels as the inline Book (same parity).
+    let small = book_ev(
+        2_000,
+        vec![
+            upd(Side::Bid, 1_000_000, 1_000),
+            upd(Side::Ask, 1_000_200, 1_000),
+        ],
+    );
+    assert!(matches!(
+        dte_strategy::wire_from_sim(&small),
+        WireEvent::Book(_)
+    ));
+    let reference2 = hand.on_event(&dte_strategy::wire_from_sim(&small), &fcfg);
+    drive(&mut quoter, &small);
+    assert_eq!(quoter.last_row, reference2.last().copied());
+    assert_eq!(quoter.tele.rows.load(rl), 2);
+
+    // Adversarial: a crossed book still emits a row — it must be COUNTED.
+    let crossed = book_ev(
+        3_000,
+        vec![
+            upd(Side::Bid, 1_000_400, 1_000),
+            upd(Side::Ask, 1_000_200, 1_000),
+        ],
+    );
+    drive(&mut quoter, &crossed);
+    assert!(
+        quoter.last_row.is_some_and(|r| r.spread_ticks < 0.0),
+        "a crossed book emits a row with a negative spread"
+    );
+    assert_eq!(quoter.tele.rows.load(rl), 3);
+    assert_eq!(quoter.tele.rows_crossed.load(rl), 1);
 }

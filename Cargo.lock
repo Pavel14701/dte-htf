@@ -370,6 +370,7 @@ dependencies = [
  "dte-core",
  "dte-pricing",
  "dte-recfmt",
+ "dte-strategy",
  "dte-venue",
 ]
 

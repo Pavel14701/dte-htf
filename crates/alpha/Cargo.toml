@@ -20,6 +20,13 @@ dte-backtester = { path = "../backtester" }
 # Cargo.toml III.3.3); dte-pricing's own normal dep on dte-alpha forms a
 # dev-cycle, which Cargo supports (dev-deps never feed the lib build).
 dte-pricing = { path = "../pricing" }
+# Gate harness feed parity (H5, 2026-12-12): `gate_ridge_oos`'s quoter
+# feeds its extractor through the PRODUCTION sim→wire converter
+# (`dte_strategy::wire_from_sim`). The harness's former private copy
+# truncated every batch to the 16-update inline window and the quoter
+# never saw the book. Same workspace-internal dev-cycle pattern as
+# dte-pricing above.
+dte-strategy = { path = "../strategy" }
 criterion.workspace = true
 
 [[bench]]
