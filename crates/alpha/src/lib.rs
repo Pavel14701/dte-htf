@@ -35,6 +35,9 @@
 //!   purge/embargo rule), Deflated Sharpe Ratio (Bailey–López de Prado),
 //!   PBO via CSCV, circular block bootstrap p-value, Pearson information
 //!   coefficient;
+//! * [`bars`] — trade-tape OHLCV bars (ADR-0007 G1): UTC-aligned buckets
+//!   on the exchange timestamp, integer end to end, no synthetic bars,
+//!   gap / stream-end flags ([`bars::BarAggregator`], [`bars::roll_up`]);
 //! * [`extract_archive`] — recfmt archive walking (CRC gate, exact event
 //!   counts) producing feature rows; `from_synthetic` for tests/benches.
 //!
@@ -59,11 +62,13 @@
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod bars;
 pub mod extract_archive;
 pub mod features;
 pub mod lin;
 pub mod validation;
 
+pub use bars::{roll_up, Bar, BarAggregator, BarClose};
 pub use extract_archive::{
     extract_archive, from_synthetic, walk_archive, ArchiveExtraction, ExtractError, ExtractStats,
 };
